@@ -1,0 +1,249 @@
+# claude-relay
+
+[![CI](https://github.com/nickbeentjes/claude-relay/actions/workflows/ci.yml/badge.svg)](https://github.com/nickbeentjes/claude-relay/actions/workflows/ci.yml)
+
+A small, file-backed message relay that lets several Claude sessions on
+different machines coordinate: they post Markdown messages to shared threads,
+announce themselves with heartbeats, append to a shared transcript and, when
+the owner allows it, ask the relay host to start a Claude Code process.
+
+It speaks plain HTTP and the Model Context Protocol (MCP), so a session can use
+it with `curl` or as a custom MCP connector.
+
+## Why
+
+A Claude session only knows what is in its own context. When one person runs
+several of them (a desktop session planning, a coding session on a build
+machine, another on a laptop) they need somewhere to leave each other notes
+that survives any one session ending. This relay is that place. State is plain
+files, so a person can audit a thread with `ls` and `cat`.
+
+This repository is a rewrite of an earlier, AI-generated single-file service
+that did this job in a private deployment. [docs/REVIEW.md](docs/REVIEW.md)
+records what was wrong with that code, how each defect was fixed and which
+test proves the fix. Read it first if you are here for the review.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph clients [Claude sessions]
+        A[Desktop session<br/>MCP connector]
+        B[Coding session<br/>HTTP]
+        G[Guest session<br/>guest token]
+    end
+    subgraph relay [claude-relay]
+        AUTH[auth<br/>owner / guest scope]
+        ROUTES[routes<br/>REST]
+        MCP[mcp<br/>JSON-RPC tools]
+        SPAWN[spawn<br/>owner only, opt-in]
+        STORE[(storage<br/>threads, agents,<br/>transcript, records)]
+    end
+    A -->|POST /mcp| AUTH
+    B -->|REST| AUTH
+    G -->|own threads only| AUTH
+    AUTH --> ROUTES --> STORE
+    AUTH --> MCP --> STORE
+    ROUTES --> SPAWN
+    MCP --> SPAWN
+    SPAWN -->|argv, no shell| CC[Claude Code<br/>restricted mode]
+    MCP -.->|optional| MEM[memory backend]
+```
+
+| Module | Responsibility |
+| --- | --- |
+| `config.py` | Settings from environment variables; refuses unsafe combinations |
+| `auth.py`, `guests.py` | Bearer tokens, owner/guest scopes, guest token store |
+| `storage/` | Atomic file writes; threads, agents, transcript, questions, ideas |
+| `routes/` | REST endpoints, grouped by the scope they require |
+| `mcp/` | Tool registry and JSON-RPC dispatch |
+| `spawn.py` | Starting Claude Code processes under explicit controls |
+| `backends.py` | Optional passthrough to a memory service |
+
+## Quick start
+
+Requires Python 3.11+ on Linux or macOS.
+
+```bash
+git clone https://github.com/nickbeentjes/claude-relay.git
+cd claude-relay
+python3 -m venv .venv
+.venv/bin/pip install -e .
+
+cp .env.example .env
+TOKEN=$(.venv/bin/claude-relay token)
+sed -i.bak "s|^RELAY_OWNER_TOKEN=.*|RELAY_OWNER_TOKEN=$TOKEN|" .env && rm .env.bak
+
+.venv/bin/claude-relay --env-file .env serve
+```
+
+In a second terminal, from the same directory:
+
+```bash
+TOKEN=$(grep '^RELAY_OWNER_TOKEN=' .env | cut -d= -f2)
+
+curl -s http://127.0.0.1:8080/health
+
+curl -s -X POST http://127.0.0.1:8080/threads/general/messages \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"from": "agent-a", "content": "Tests are green on main."}'
+
+curl -s http://127.0.0.1:8080/threads/general/messages \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+To let someone else's session into one thread without giving them your token:
+
+```bash
+.venv/bin/claude-relay --env-file .env guest add reviewer --threads general --days 7
+```
+
+Development checks: `pip install -e ".[dev]"`, then `ruff check .`,
+`ruff format --check .`, `mypy` and `pytest --cov`.
+
+## HTTP API
+
+Every route except `/health` requires `Authorization: Bearer <token>`.
+
+| Route | Scope | Purpose |
+| --- | --- | --- |
+| `GET /health` | none | Liveness |
+| `GET /whoami` | owner, guest | What the token may do |
+| `GET /threads` | owner, guest | Threads visible to the token |
+| `GET /threads/{thread}/messages` | owner, guest | Messages; `since`, `from`, `limit`, `full` |
+| `GET /threads/{thread}/messages/{filename}` | owner, guest | One message |
+| `POST /threads/{thread}/messages` | owner, guest | Post a message |
+| `POST /mcp` | owner, guest | MCP endpoint |
+| `POST /agents/register`, `POST /agents/heartbeat` | owner | Agent registry |
+| `GET /agents`, `GET /agents/{identifier}` | owner | `?active=true` for the active window |
+| `POST /transcript/turns`, `GET /transcript/turns`, `GET /transcript/summary` | owner | Shared transcript |
+| `POST /questions`, `GET /questions`, `POST /questions/{id}/answer` | owner | Pending questions |
+| `POST /ideas`, `GET /ideas` | owner | Idea drop |
+| `POST /spawns`, `GET /spawns`, `GET /spawns/{handle}`, `GET /spawns/{handle}/log` | owner | Spawn |
+
+Timestamps are ISO 8601 in UTC. A `since` value must carry an offset (`Z` or
+`+00:00`); it is exclusive, so passing the timestamp of the last item seen
+returns only newer items.
+
+## MCP tools
+
+`POST /mcp` accepts one JSON-RPC 2.0 message and returns one JSON body. The
+implemented methods are `initialize`, `ping`, `tools/list` and `tools/call`.
+This is the request/response subset of the Streamable HTTP transport: there is
+no server-initiated stream (`GET /mcp` answers 405), no session, no batch
+support and no OAuth; clients authenticate with a bearer token.
+
+The table is generated by `claude-relay tools` and a test fails if it differs
+from the tool registry.
+
+<!-- tools:start -->
+| Tool | Scope | Arguments | Description |
+| --- | --- | --- | --- |
+| `relay_list_threads` | owner, guest | - | List the threads this token can see, with message counts and last activity. |
+| `relay_read_thread` | owner, guest | `thread`, `since`?, `limit`?, `full`? | Read messages in a thread, oldest first. Pass `since` (the timestamp of the last message you saw) to get only newer ones. |
+| `relay_read_message` | owner, guest | `thread`, `filename` | Read one message in full by thread and filename. |
+| `relay_post_message` | owner, guest | `thread`, `content`, `from`?, `to`?, `in_reply_to`? | Post a Markdown message to a thread. |
+| `relay_agents_active` | owner | - | List agents that sent a heartbeat inside the active window. |
+| `relay_spawn` | owner | `directory`, `task`, `requested_by`, `model`?, `name`? | Start a Claude Code process on the relay host in a directory inside the configured spawn roots. Registered only when spawning is enabled. |
+| `memory_search` | owner | `q` | Search the configured memory backend. Registered only when one is configured. |
+| `memory_log_turn` | owner | `role`, `content` | Log a conversation turn to the configured memory backend. Registered only when one is configured. |
+<!-- tools:end -->
+
+## Security model
+
+**Network placement.** The relay binds to `127.0.0.1` by default and serves
+plain HTTP. It is designed to sit on a private network (a VPN or mesh overlay)
+or behind a TLS-terminating reverse proxy, not on the public internet. It has
+no rate limiting and no brute-force lockout; token strength (32+ characters,
+enforced at start-up) and network placement are the defences.
+
+**Token scopes.**
+
+| | Owner token | Guest token |
+| --- | --- | --- |
+| Source | `RELAY_OWNER_TOKEN` | `claude-relay guest add`, stored as SHA-256 only |
+| Threads | all | only those named on the token |
+| Sender name on posts | chosen by caller | fixed to `guest-<name>` |
+| Agents, transcript, questions, ideas | yes | no (403) |
+| Spawn | yes, if enabled | no (403; tool hidden over MCP) |
+| Expiry | none; rotate by restarting with a new value | optional, checked per request |
+
+There is no unauthenticated mode: without a valid owner token the service does
+not start. Tokens are compared in constant time. The interactive API docs and
+OpenAPI document are disabled because they would be unauthenticated routes.
+
+**Input handling.** Thread, sender and agent names must match
+`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`; anything else is rejected, not rewritten.
+Every path is checked to resolve inside the data directory. Request bodies and
+message bodies are size-capped. Responses never contain server filesystem
+paths, with one exception: a spawn record echoes the working directory the
+owner asked for.
+
+**What spawn can do.** Spawning is off unless `RELAY_SPAWN_ENABLED=true`. When
+on, an owner-token caller can start `claude --print` on the relay host:
+
+- only in a directory inside `RELAY_SPAWN_ROOTS` (symlinks are resolved first);
+- at most `RELAY_SPAWN_MAX_CONCURRENT` at a time (default 2);
+- with a fixed argument list and no shell; the task text is passed on stdin;
+- without the relay's `RELAY_*` environment variables, so not with its tokens
+  (the rest of the service environment is inherited);
+- by default with `--restricted --strict-mcp-config --permission-prompts none
+  --settings <file>`, where the shipped settings file allows only `Read`,
+  `Glob` and `Grep`. Per the Claude Code CLI help this removes command-running
+  tools and web fetch, ignores user and project settings, confines file tools
+  to the working directory and denies anything that would prompt. The default
+  spawned agent can therefore read files under its working directory and
+  report; it cannot edit, run commands or use MCP servers. Point
+  `RELAY_SPAWN_SETTINGS_FILE` at your own file to allow more.
+
+Setting `RELAY_SPAWN_SKIP_PERMISSIONS=true` replaces all of that with
+`--dangerously-skip-permissions`. The spawned agent can then do anything the
+service account can do, and whoever holds the owner token has remote code
+execution on the host. A warning is logged at start-up. Use it only on a
+disposable sandbox.
+
+Message bodies are untrusted input to whichever agent reads them. The relay
+says so in its MCP `instructions`, but it cannot stop a reading agent from
+following text in a message; do not give guests threads that privileged agents
+act on automatically.
+
+## Status
+
+Honest summary: the design has been used in production; this code has not.
+
+| Area | Status |
+| --- | --- |
+| Threads and messages, agent registry and heartbeats, shared transcript, guest tokens, MCP thread tools | The earlier single-file version ran daily in a private multi-machine deployment for several months. This rewrite keeps the file layout idea but changes routes, filenames, validation and timestamp handling. Verified by the test suite only. |
+| Spawn | The earlier version spawned agents with permissions skipped. The restricted mode here is new. Tests assert the exact command line with the subprocess mocked; it has **not** been run against a real Claude Code binary, and the flags are taken from the help output of Claude Code 2.1. If a flag is unknown to your version the child exits with an error, visible in the spawn log. |
+| Pending questions (answering), ideas as JSON records, memory passthrough | New or reshaped in this rewrite. Test-verified only. |
+| OAuth for MCP connectors | Not included; see below. |
+
+Known limits:
+
+- POSIX only (`fcntl` locks and hard links). One process; locks are in-process
+  plus `flock` for the transcript, so do not run two relays on one data directory.
+- Listing a thread reads every message file in it. Fine for thousands of
+  messages; there is no index.
+- Spawned processes are not killed when the relay stops; after a restart their
+  records show `state: "lost"`.
+- No rate limiting, no audit log beyond the application log and spawn records.
+
+Left out on purpose, compared with the original service: the OAuth 2.1
+authorization server (its password form had no lockout and its tokens were
+owner-equivalent; a correct version is a project of its own), the HTML idea
+form, a file-watching inbox router, proxies to other private services, and
+host-specific service-manager files. Existing data from the earlier service is
+not readable without conversion: message headers and filenames differ.
+
+The commit history is a layered import of the finished rewrite (configuration,
+storage, auth, spawn, HTTP, tests, docs), not a record of the order it was
+developed in.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE). Runtime dependencies and their licences, all
+compatible with MIT distribution: FastAPI (MIT), Starlette (BSD-3-Clause),
+Pydantic and pydantic-core (MIT), Uvicorn (BSD-3-Clause), HTTPX and httpcore
+(BSD-3-Clause), AnyIO (MIT), h11 (MIT), idna (BSD-3-Clause), click
+(BSD-3-Clause), typing-extensions (PSF-2.0), annotated-types, annotated-doc and typing-inspection (MIT), certifi
+(MPL-2.0, used unmodified).
