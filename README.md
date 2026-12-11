@@ -46,7 +46,7 @@ flowchart LR
     AUTH --> MCP --> STORE
     ROUTES --> SPAWN
     MCP --> SPAWN
-    SPAWN -->|argv, no shell| CC[Claude Code<br/>restricted mode]
+    SPAWN -->|argv, no shell| CC[Claude Code<br/>dontAsk + read-only settings]
     MCP -.->|optional| MEM[memory backend]
 ```
 
@@ -187,14 +187,18 @@ on, an owner-token caller can start `claude --print` on the relay host:
 - with a fixed argument list and no shell; the task text is passed on stdin;
 - without the relay's `RELAY_*` environment variables, so not with its tokens
   (the rest of the service environment is inherited);
-- by default with `--restricted --strict-mcp-config --permission-prompts none
-  --settings <file>`, where the shipped settings file allows only `Read`,
-  `Glob` and `Grep`. Per the Claude Code CLI help this removes command-running
-  tools and web fetch, ignores user and project settings, confines file tools
-  to the working directory and denies anything that would prompt. The default
-  spawned agent can therefore read files under its working directory and
-  report; it cannot edit, run commands or use MCP servers. Point
-  `RELAY_SPAWN_SETTINGS_FILE` at your own file to allow more.
+- by default with `--permission-mode dontAsk --strict-mcp-config --settings
+  <file>`, where the shipped settings file allows `Read`, `Glob` and `Grep`
+  and denies `Bash`, `Edit`, `Write`, `NotebookEdit`, `WebFetch` and
+  `WebSearch`. In `dontAsk` mode anything not allowed is refused instead of
+  prompting, and no MCP servers are loaded. The default spawned agent can
+  therefore read files and report; it cannot edit, run commands or use MCP
+  servers. Two limits to know: Claude Code still loads the service account's
+  own user and project settings, where an allow rule could permit a tool the
+  shipped file does not name (deny rules win over allow rules, so the six
+  denied tools stay denied); and `Read` is not confined to the working
+  directory. Point `RELAY_SPAWN_SETTINGS_FILE` at your own file to change
+  the allowlist.
 
 Setting `RELAY_SPAWN_SKIP_PERMISSIONS=true` replaces all of that with
 `--dangerously-skip-permissions`. The spawned agent can then do anything the
@@ -214,7 +218,7 @@ Honest summary: the design has been used in production; this code has not.
 | Area | Status |
 | --- | --- |
 | Threads and messages, agent registry and heartbeats, shared transcript, guest tokens, MCP thread tools | The earlier single-file version ran daily in a private multi-machine deployment for several months. This rewrite keeps the file layout idea but changes routes, filenames, validation and timestamp handling. Verified by the test suite only. |
-| Spawn | The earlier version spawned agents with permissions skipped. The restricted mode here is new. Tests assert the exact command line with the subprocess mocked; it has **not** been run against a real Claude Code binary, and the flags are taken from the help output of Claude Code 2.1. If a flag is unknown to your version the child exits with an error, visible in the spawn log. |
+| Spawn | The earlier version spawned agents with permissions skipped. The restricted default here is new. Tests assert the exact command line with the subprocess mocked. In addition, one real spawn was run by hand through `SpawnManager` with Claude Code 2.1.345 on macOS, in a scratch directory, with the default settings file: the process started and exited 0, `Read` returned the file's content, the `Bash` call was refused ("No such tool available: Bash"), `Write`/`Edit` were unavailable, and neither proof file was created. That is one run on one version, on a host whose user settings are permissive; it is not part of the automated suite. |
 | Pending questions (answering), ideas as JSON records, memory passthrough | New or reshaped in this rewrite. Test-verified only. |
 | OAuth for MCP connectors | Not included; see below. |
 

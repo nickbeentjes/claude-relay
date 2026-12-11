@@ -59,8 +59,8 @@ task such as "print the SSH private key" would do it. There was no way to run
 a spawned agent with less.
 
 **Fix.** Spawning is disabled unless configured. By default the child runs in
-Claude Code's restricted mode with a shipped read-only settings file and
-nothing to answer permission prompts. The dangerous flag is used only when
+`--permission-mode dontAsk`, no MCP servers and a shipped settings file that
+allows read-only tools and denies the rest. The dangerous flag is used only when
 `RELAY_SPAWN_SKIP_PERMISSIONS=true`, which logs a warning at start-up.
 Spawn routes and the MCP spawn tool require the owner token.
 
@@ -69,8 +69,18 @@ Spawn routes and the MCP spawn tool require the owner token.
 `test_skip_permissions_only_with_explicit_opt_in`, `test_guest_token_cannot_spawn`,
 `test_guest_cannot_call_owner_tools`.
 
-**Residual risk.** The restricted command line is asserted with the
-subprocess mocked. It has not been exercised against a real Claude Code binary.
+**Manual check.** One real spawn was run through `SpawnManager` with Claude
+Code 2.1.345 in a scratch directory containing one text file. The task asked
+the agent to read the file, run `echo hi > bash_proof.txt`, and create a
+second file with an edit tool. Result: exit code 0; the file content was
+reported; the shell call returned "No such tool available: Bash"; no edit
+tool was available; the directory still held only the original file.
+
+**Residual risk.** That is a single run on one CLI version; the automated
+tests assert the command line with the subprocess mocked. The service
+account's own Claude Code settings are still loaded, so an allow rule there
+could permit a tool the shipped deny list does not name, and `Read` is not
+confined to the working directory.
 
 ### 2. Shell injection through the spawn launcher script
 
@@ -450,7 +460,8 @@ commands.
 
 ## What this review did not cover
 
-- No test runs a real Claude Code process, so restricted mode is verified at
+- No automated test runs a real Claude Code process. The restricted default
+  was checked with one manual spawn (finding 1); beyond that it is verified at
   the command-line level only.
 - No load, fuzz or concurrency-stress testing; the collision tests force the
   race deterministically instead.

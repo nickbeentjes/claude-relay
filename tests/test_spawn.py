@@ -129,10 +129,9 @@ def test_default_command_line_is_restricted(
         "--print",
         "--model",
         "haiku",
-        "--restricted",
+        "--permission-mode",
+        "dontAsk",
         "--strict-mcp-config",
-        "--permission-prompts",
-        "none",
         "--settings",
         str(default_spawn_settings_file()),
     )

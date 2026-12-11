@@ -6,8 +6,9 @@ This is the most powerful thing the relay does, so every control is explicit:
 * owner token only (enforced by the route and by the MCP tool registry);
 * the working directory must lie inside ``RELAY_SPAWN_ROOTS``;
 * the process is started without a shell, with a fixed argument list;
-* by default it runs in Claude Code's restricted mode with a settings file
-  that allows read-only tools, and nothing answers permission prompts;
+* by default it runs with ``--permission-mode dontAsk`` and a settings file
+  that allows read-only tools and denies the rest, so anything that would
+  need approval is refused, and with no MCP servers;
 * ``--dangerously-skip-permissions`` is used only when
   ``RELAY_SPAWN_SKIP_PERMISSIONS`` is set;
 * the child does not inherit the relay's own ``RELAY_*`` variables, so it
@@ -88,10 +89,9 @@ class SpawnManager:
             return [*command, "--dangerously-skip-permissions"]
         return [
             *command,
-            "--restricted",
+            "--permission-mode",
+            "dontAsk",
             "--strict-mcp-config",
-            "--permission-prompts",
-            "none",
             "--settings",
             str(self._settings.settings_file),
         ]
