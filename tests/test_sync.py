@@ -240,6 +240,8 @@ def test_a_thread_the_store_does_not_carry_stays_local(
     node = make_node("nodea")
     node.post()
     local = node.post(thread="client-acme.orders")
+    # Keeping it local is the plan, not a failed attempt to publish it.
+    assert (node.state, node.sync.status()["unsynced_commits"]) == ("ok", 0)
     node.post()
     assert f"threads/client-acme.orders/{local}" in node.files()
     assert all("client-acme" not in name for name in remote_files(remote))
@@ -408,13 +410,39 @@ def test_rewritten_history_halts(make_node: NodeFactory, tmp_path: Path, remote:
     assert victim.sync.sync()["state"] == "halted"  # never resets itself
 
 
-def test_deleted_remote_branch_halts(make_node: NodeFactory, remote: Path) -> None:
+def test_deleted_remote_branch_halts_and_stays_halted(make_node: NodeFactory, remote: Path) -> None:
     victim = make_node("nodea")
     victim.post()
+    tip = git(remote, "rev-parse", "main").strip()
     git(remote, "update-ref", "-d", "refs/heads/main")
     assert victim.sync.sync()["state"] == "halted"
     assert "disappeared" in victim.reason
-    assert len(victim.files()) == 1
+    # A halted node does not push: it must not recreate the branch on its own.
+    victim.post(body="while halted")
+    assert git(remote, "for-each-ref", "refs/heads").strip() == ""
+    assert len(victim.files()) == 2
+    # Nor does it resume by itself when the remote looks right again.
+    git(remote, "update-ref", "refs/heads/main", tip)
+    assert victim.sync.sync()["state"] == "halted"
+    assert git(remote, "rev-parse", "main").strip() == tip
+
+
+def test_remote_file_at_the_path_of_an_unpushed_local_message(
+    make_node: NodeFactory, tmp_path: Path, remote: Path
+) -> None:
+    victim = make_node("nodea")
+    victim.post()
+    attacker = Attacker(tmp_path, remote)
+    quiet = MessageStore(victim.sync.threads_dir, FakeClock(), MAX_BYTES, lambda: "nodez-abc123")
+    mine = quiet.post(thread="hq.plans", sender="alice", recipient="*", body="local, unpushed")
+    path = f"threads/hq.plans/{mine.filename}"
+    git(victim.repo, "add", "--", path)
+    git(victim.repo, "commit", "-q", "-m", "msg")
+    attacker.add(path, "someone else's text\n")
+    attacker.push()
+    assert victim.sync.sync()["state"] == "halted"
+    assert "a change to an existing message" in victim.reason
+    assert victim.store.read("hq.plans", mine.filename).body == "local, unpushed"
 
 
 def test_path_rule_rejects_traversal_and_odd_names(make_node: NodeFactory) -> None:
