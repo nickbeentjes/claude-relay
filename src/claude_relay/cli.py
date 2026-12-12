@@ -1,4 +1,4 @@
-"""Command-line interface: run the server and manage guest tokens."""
+"""Command-line interface: run the server and administer scoped tokens."""
 
 from __future__ import annotations
 
@@ -15,11 +15,14 @@ import uvicorn
 
 from claude_relay import __version__
 from claude_relay.app import create_app
+from claude_relay.audit import AuditLog
 from claude_relay.config import ConfigError, Settings, load_env_file
-from claude_relay.errors import InvalidInputError
-from claude_relay.guests import GuestStore
+from claude_relay.errors import RelayError
 from claude_relay.mcp.tools import markdown_table
 from claude_relay.timeutil import format_timestamp, utc_now
+from claude_relay.tokens import TokenRecord, TokenStore
+
+ADMIN_ID = "admin-cli"
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -35,15 +38,29 @@ def _build_parser() -> argparse.ArgumentParser:
     commands.add_parser("token", help="print a new random token suitable for RELAY_OWNER_TOKEN")
     commands.add_parser("tools", help="print the MCP tool table as Markdown")
 
-    guest = commands.add_parser("guest", help="manage guest tokens")
-    actions = guest.add_subparsers(dest="action", required=True)
-    add = actions.add_parser("add", help="create a guest and print its token once")
-    add.add_argument("name")
-    add.add_argument("--threads", required=True, help="comma-separated thread names")
-    add.add_argument("--days", type=int, default=14, help="lifetime in days; 0 never expires")
-    actions.add_parser("list", help="show guests")
-    revoke = actions.add_parser("revoke", help="remove every token issued under a name")
-    revoke.add_argument("name")
+    tokens = commands.add_parser("tokens", help="issue, list, revoke and rotate scoped tokens")
+    actions = tokens.add_subparsers(dest="action", required=True)
+    issue = actions.add_parser("issue", help="create a token and print its value once")
+    issue.add_argument("name", help="the agent or client name stamped on what the token posts")
+    issue.add_argument(
+        "--grant",
+        action="append",
+        default=[],
+        metavar="GRANT",
+        help="read:<target>, write:<target>, direct:<target>, threads:list, agents:read "
+        "or agents:write; <target> is <compartment>/* or one thread name. Repeatable.",
+    )
+    issue.add_argument(
+        "--client",
+        action="store_true",
+        help="flag the token as a client: it can never hold a grant in an owner compartment",
+    )
+    issue.add_argument("--days", type=int, default=0, help="lifetime in days; 0 never expires")
+    actions.add_parser("list", help="show tokens: ids, names, grants, flags, last use")
+    revoke = actions.add_parser("revoke", help="remove a token by id or name")
+    revoke.add_argument("token", metavar="ID_OR_NAME")
+    rotate = actions.add_parser("rotate", help="replace a token's value and print the new one once")
+    rotate.add_argument("token", metavar="ID")
     return parser
 
 
@@ -53,27 +70,64 @@ def _load_settings(env_file: Path | None) -> Settings:
     return Settings.from_env(env)
 
 
-def _guest_command(args: argparse.Namespace, settings: Settings) -> int:
-    store = GuestStore(settings.guests_file, utc_now)
-    if args.action == "add":
+def _describe(record: TokenRecord) -> list[str]:
+    expiry = format_timestamp(record.expires_at) if record.expires_at else "never"
+    return [
+        f"id:      {record.id}",
+        f"name:    {record.name}",
+        f"client:  {'yes' if record.client else 'no'}",
+        f"grants:  {' '.join(record.grants)}",
+        f"expires: {expiry}",
+    ]
+
+
+def _tokens_command(args: argparse.Namespace, settings: Settings) -> int:
+    store = TokenStore(settings.tokens_file, utc_now, settings.compartments)
+    audit = AuditLog(settings.audit_file, utc_now)
+    if args.action == "issue":
         if args.days < 0:
             raise ConfigError("--days cannot be negative")
-        threads = [item.strip() for item in args.threads.split(",") if item.strip()]
-        token = store.add(args.name, threads, timedelta(days=args.days) if args.days else None)
-        print(f"guest:   {args.name}")
-        print(f"threads: {', '.join(threads)}")
-        print(f"expires: {f'in {args.days} days' if args.days else 'never'}")
+        record, token = store.issue(
+            args.name,
+            args.grant,
+            client=args.client,
+            ttl=timedelta(days=args.days) if args.days else None,
+        )
+        audit.record(ADMIN_ID, f"token.issue {record.id}", "ok")
+        print("\n".join(_describe(record)))
         print(f"token:   {token}")
         print("The token is shown once and is not stored. Send it over a private channel.")
     elif args.action == "list":
         records = store.load()
+        last_used = audit.last_used()
         if not records:
-            print("no guests")
-        for record in records.values():
+            print("no tokens")
+        for record in records:
             expiry = format_timestamp(record.expires_at) if record.expires_at else "never"
-            print(f"{record.name}\t{','.join(record.threads)}\texpires {expiry}")
+            print(
+                "\t".join(
+                    [
+                        record.id,
+                        record.name,
+                        "client" if record.client else "agent",
+                        ",".join(record.grants),
+                        f"created {format_timestamp(record.created_at)}",
+                        f"expires {expiry}",
+                        f"last used {last_used.get(record.id, 'never')}",
+                    ]
+                )
+            )
+    elif args.action == "revoke":
+        removed = store.revoke(args.token)
+        for record in removed:
+            audit.record(ADMIN_ID, f"token.revoke {record.id}", "ok")
+        print(f"revoked {len(removed)} token(s) matching {args.token}")
     else:
-        print(f"revoked {store.revoke(args.name)} token(s) for {args.name}")
+        record, token = store.rotate(args.token)
+        audit.record(ADMIN_ID, f"token.rotate {record.id}", "ok")
+        print("\n".join(_describe(record)))
+        print(f"token:   {token}")
+        print("The old value no longer works. The new one is shown once and is not stored.")
     return 0
 
 
@@ -87,13 +141,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     try:
         settings = _load_settings(args.env_file)
-        if args.command == "guest":
-            return _guest_command(args, settings)
+        if args.command == "tokens":
+            return _tokens_command(args, settings)
         logging.basicConfig(
             level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s"
         )
         app = create_app(settings)
-    except (ConfigError, InvalidInputError, ValueError, OSError) as exc:
+    except (ConfigError, RelayError, ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     uvicorn.run(app, host=settings.host, port=settings.port, log_level="info")

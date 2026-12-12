@@ -53,6 +53,8 @@ class AgentRecord(BaseModel):
     blocked_on: SingleLine | None = None
     eta: SingleLine | None = None
     session_id: SingleLine | None = None
+    token_id: Name | None = None
+    """Id of the token that last registered this agent, recorded by the relay."""
 
     def to_dict(self) -> dict[str, Any]:
         return self.model_dump(mode="json")
@@ -75,6 +77,7 @@ class AgentRegistry:
         location: str,
         model: str,
         capabilities: list[str],
+        token_id: str | None = None,
     ) -> AgentRecord:
         """Create or update an agent, keeping ``first_seen`` and live state."""
         require_name(identifier, "agent identifier")
@@ -90,6 +93,7 @@ class AgentRegistry:
                     capabilities=capabilities,
                     first_seen=now,
                     last_seen=now,
+                    token_id=token_id,
                 )
             else:
                 record = existing.model_copy(
@@ -99,6 +103,7 @@ class AgentRegistry:
                         "model": model,
                         "capabilities": capabilities,
                         "last_seen": now,
+                        "token_id": token_id,
                     }
                 )
             self._save(record)

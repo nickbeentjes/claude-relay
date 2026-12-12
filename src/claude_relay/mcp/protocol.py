@@ -18,7 +18,7 @@ from pydantic import ValidationError
 from claude_relay import __version__
 from claude_relay.auth import Principal
 from claude_relay.errors import RelayError
-from claude_relay.mcp.tools import tools_for
+from claude_relay.mcp.tools import registered_tools, tools_for
 from claude_relay.services import Services
 
 logger = logging.getLogger(__name__)
@@ -112,11 +112,17 @@ async def _call_tool(
     if not isinstance(name, str) or not isinstance(arguments, dict):
         return _error(request_id, INVALID_PARAMS, "tools/call needs a name and an arguments object")
     # A tool the caller may not use is reported exactly like one that does
-    # not exist, so a guest cannot probe for owner tools.
+    # not exist, so a scoped token cannot probe for owner tools.
     tool = next((t for t in tools_for(services, principal) if t.name == name), None)
     if tool is None:
+        known = any(t.name == name for t in registered_tools(services))
+        services.audit.record(
+            principal.token_id, f"tool {name}" if known else "tool (unknown)", "not_found"
+        )
         return _error(request_id, INVALID_PARAMS, f"unknown tool: {name}")
-    logger.info("tool call %s by %s", tool.name, principal.name)
+    logger.info("tool call %s by %s", tool.name, principal.token_id)
+    if tool.owner_only:
+        services.audit.record(principal.token_id, f"tool {tool.name}", "allowed")
     try:
         payload = await tool.call(services, principal, arguments)
     except ValidationError as exc:

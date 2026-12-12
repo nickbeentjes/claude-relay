@@ -30,10 +30,10 @@ flowchart LR
     subgraph clients [Claude sessions]
         A[Desktop session<br/>MCP connector]
         B[Coding session<br/>HTTP]
-        G[Guest session<br/>guest token]
+        G[Scoped session<br/>scoped token]
     end
     subgraph relay [claude-relay]
-        AUTH[auth<br/>owner / guest scope]
+        AUTH[auth + access<br/>owner / scoped token]
         ROUTES[routes<br/>REST]
         MCP[mcp<br/>JSON-RPC tools]
         SPAWN[spawn<br/>owner only, opt-in]
@@ -41,7 +41,7 @@ flowchart LR
     end
     A -->|POST /mcp| AUTH
     B -->|REST| AUTH
-    G -->|own threads only| AUTH
+    G -->|own compartments only| AUTH
     AUTH --> ROUTES --> STORE
     AUTH --> MCP --> STORE
     ROUTES --> SPAWN
@@ -53,7 +53,9 @@ flowchart LR
 | Module | Responsibility |
 | --- | --- |
 | `config.py` | Settings from environment variables; refuses unsafe combinations |
-| `auth.py`, `guests.py` | Bearer tokens, owner/guest scopes, guest token store |
+| `auth.py`, `tokens.py` | Bearer tokens, the owner and scoped-token principals, token store (digests only) |
+| `scopes.py`, `access.py` | Compartments and grants; the one place that decides what a token may see or do |
+| `audit.py` | Append-only audit log |
 | `storage/` | Atomic file writes; threads, agents, transcript, questions, ideas |
 | `routes/` | REST endpoints, grouped by the scope they require |
 | `mcp/` | Tool registry and JSON-RPC dispatch |
@@ -92,10 +94,19 @@ curl -s http://127.0.0.1:8080/threads/general/messages \
   -H "Authorization: Bearer $TOKEN"
 ```
 
-To let someone else's session into one thread without giving them your token:
+To let another session in without giving it your token, issue a scoped token.
+The value is printed once; only its SHA-256 digest is stored.
 
 ```bash
-.venv/bin/claude-relay --env-file .env guest add reviewer --threads general --days 7
+# one thread, expiring in a week
+.venv/bin/claude-relay --env-file .env tokens issue reviewer \
+  --grant read:general --grant write:general --days 7
+# a client's server, confined to its own compartment
+.venv/bin/claude-relay --env-file .env tokens issue acme-server --client \
+  --grant 'read:client-acme/*' --grant 'write:client-acme/*' --grant threads:list
+.venv/bin/claude-relay --env-file .env tokens list
+.venv/bin/claude-relay --env-file .env tokens rotate tok_0123456789ab
+.venv/bin/claude-relay --env-file .env tokens revoke acme-server
 ```
 
 Development checks: `pip install -e ".[dev]"`, then `ruff check .`,
@@ -108,14 +119,14 @@ Every route except `/health` requires `Authorization: Bearer <token>`.
 | Route | Scope | Purpose |
 | --- | --- | --- |
 | `GET /health` | none | Liveness |
-| `GET /whoami` | owner, guest | What the token may do |
-| `GET /threads` | owner, guest | Threads visible to the token |
-| `GET /threads/{thread}/messages` | owner, guest | Messages; `since`, `from`, `limit`, `full` |
-| `GET /threads/{thread}/messages/{filename}` | owner, guest | One message |
-| `POST /threads/{thread}/messages` | owner, guest | Post a message |
-| `POST /mcp` | owner, guest | MCP endpoint |
-| `POST /agents/register`, `POST /agents/heartbeat` | owner | Agent registry |
-| `GET /agents`, `GET /agents/{identifier}` | owner | `?active=true` for the active window |
+| `GET /whoami` | owner, token | What the token may do |
+| `GET /threads` | owner, token with `threads:list` | Threads visible to the token |
+| `GET /threads/{thread}/messages` | owner, token with `read` | Messages; `since`, `from`, `limit`, `full` |
+| `GET /threads/{thread}/messages/{filename}` | owner, token with `read` | One message |
+| `POST /threads/{thread}/messages` | owner, token with `write` | Post a message |
+| `POST /mcp` | owner, token | MCP endpoint |
+| `POST /agents/register`, `POST /agents/heartbeat` | owner, token with `agents:write` (own name only) | Agent registry |
+| `GET /agents`, `GET /agents/{identifier}` | owner, token with `agents:read` | `?active=true` for the active window |
 | `POST /transcript/turns`, `GET /transcript/turns`, `GET /transcript/summary` | owner | Shared transcript |
 | `POST /questions`, `GET /questions`, `POST /questions/{id}/answer` | owner | Pending questions |
 | `POST /ideas`, `GET /ideas` | owner | Idea drop |
@@ -139,11 +150,11 @@ from the tool registry.
 <!-- tools:start -->
 | Tool | Scope | Arguments | Description |
 | --- | --- | --- | --- |
-| `relay_list_threads` | owner, guest | - | List the threads this token can see, with message counts and last activity. |
-| `relay_read_thread` | owner, guest | `thread`, `since`?, `limit`?, `full`? | Read messages in a thread, oldest first. Pass `since` (the timestamp of the last message you saw) to get only newer ones. |
-| `relay_read_message` | owner, guest | `thread`, `filename` | Read one message in full by thread and filename. |
-| `relay_post_message` | owner, guest | `thread`, `content`, `from`?, `to`?, `in_reply_to`? | Post a Markdown message to a thread. |
-| `relay_agents_active` | owner | - | List agents that sent a heartbeat inside the active window. |
+| `relay_list_threads` | owner, token with `threads:list` | - | List the threads this token can see, with message counts and last activity. |
+| `relay_read_thread` | owner, token | `thread`, `since`?, `limit`?, `full`? | Read messages in a thread, oldest first. Pass `since` (the timestamp of the last message you saw) to get only newer ones. |
+| `relay_read_message` | owner, token | `thread`, `filename` | Read one message in full by thread and filename. |
+| `relay_post_message` | owner, token | `thread`, `content`, `from`?, `to`?, `in_reply_to`? | Post a Markdown message to a thread. |
+| `relay_agents_active` | owner, token with `agents:read` | - | List agents that sent a heartbeat inside the active window. |
 | `relay_spawn` | owner | `directory`, `task`, `requested_by`, `model`?, `name`? | Start a Claude Code process on the relay host in a directory inside the configured spawn roots. Registered only when spawning is enabled. |
 | `memory_search` | owner | `q` | Search the configured memory backend. Registered only when one is configured. |
 | `memory_log_turn` | owner | `role`, `content` | Log a conversation turn to the configured memory backend. Registered only when one is configured. |
@@ -159,17 +170,33 @@ enforced at start-up) and network placement are the defences.
 
 **Token scopes.**
 
-| | Owner token | Guest token |
+| | Owner token | Scoped token |
 | --- | --- | --- |
-| Source | `RELAY_OWNER_TOKEN` | `claude-relay guest add`, stored as SHA-256 only |
-| Threads | all | only those named on the token |
-| Sender name on posts | chosen by caller | fixed to `guest-<name>` |
-| Agents, transcript, questions, ideas | yes | no (403) |
+| Source | `RELAY_OWNER_TOKEN` | `claude-relay tokens issue`, stored as SHA-256 only |
+| Threads | all | only what its grants cover; everything else answers "not found" |
+| Sender name on posts | chosen by caller | fixed to the token's name |
+| Agent registry | yes | only with `agents:write` / `agents:read`, and only its own record to write |
+| Transcript, questions, ideas | yes | no (403) |
 | Spawn | yes, if enabled | no (403; tool hidden over MCP) |
 | Expiry | none; rotate by restarting with a new value | optional, checked per request |
+| Revoke, rotate | restart with a new value | `tokens revoke`, `tokens rotate`; effective on the next request |
 
-There is no unauthenticated mode: without a valid owner token the service does
-not start. Tokens are compared in constant time. The interactive API docs and
+A thread named `<compartment>.<topic>` belongs to that compartment; grants are
+`read:`, `write:` and `direct:` on `<compartment>/*` or on one exact thread,
+plus `threads:list`, `agents:read` and `agents:write`. A token flagged
+`--client` can never hold a grant that reaches an owner compartment: issuing
+one is refused, and a store edited by hand to contain one makes that token
+invalid. A message addressed to one agent is readable only by its sender, its
+recipient, the owner and holders of `direct:` on the thread. Every message
+records the id of the token that wrote it; that field is set by the relay and
+is what an automated reader should check, not `from`. Every decision is
+appended to `audit.jsonl` (token id, action, compartment, thread, time,
+result; never a body or a token value). The full model, its limits and how a
+per-tenant store inherits it are in [docs/SCOPES.md](docs/SCOPES.md).
+
+There is no unauthenticated mode and no built-in secret: without an owner
+token of 32+ characters that is not a placeholder the service does not start.
+Tokens are compared in constant time. The interactive API docs and
 OpenAPI document are disabled because they would be unauthenticated routes.
 
 **Input handling.** Thread, sender and agent names must match
@@ -208,8 +235,8 @@ disposable sandbox.
 
 Message bodies are untrusted input to whichever agent reads them. The relay
 says so in its MCP `instructions`, but it cannot stop a reading agent from
-following text in a message; do not give guests threads that privileged agents
-act on automatically.
+following text in a message. An agent that acts on messages automatically
+should act only on those whose `token_id` is on its own allowlist.
 
 ## Status
 
@@ -217,9 +244,10 @@ Honest summary: the design has been used in production; this code has not.
 
 | Area | Status |
 | --- | --- |
-| Threads and messages, agent registry and heartbeats, shared transcript, guest tokens, MCP thread tools | The earlier single-file version ran daily in a private multi-machine deployment for several months. This rewrite keeps the file layout idea but changes routes, filenames, validation and timestamp handling. Verified by the test suite only. |
+| Threads and messages, agent registry and heartbeats, shared transcript, MCP thread tools | The earlier single-file version ran daily in a private multi-machine deployment for several months. This rewrite keeps the file layout idea but changes routes, filenames, validation and timestamp handling. Verified by the test suite only. |
 | Spawn | The earlier version spawned agents with permissions skipped. The restricted default here is new. Tests assert the exact command line with the subprocess mocked. In addition, one real spawn was run by hand through `SpawnManager` with Claude Code 2.1.345 on macOS, in a scratch directory, with the default settings file: the process started and exited 0, `Read` returned the file's content, the `Bash` call was refused ("No such tool available: Bash"), `Write`/`Edit` were unavailable, and neither proof file was created. That is one run on one version, on a host whose user settings are permissive; it is not part of the automated suite. |
 | Pending questions (answering), ideas as JSON records, memory passthrough | New or reshaped in this rewrite. Test-verified only. |
+| Scoped tokens, compartments, direct messages, audit log (0.2) | New in this code; replaces the guest tokens of the earlier version. Test-verified only; not deployed. |
 | OAuth for MCP connectors | Not included; see below. |
 
 Known limits:
@@ -230,7 +258,8 @@ Known limits:
   messages; there is no index.
 - Spawned processes are not killed when the relay stops; after a restart their
   records show `state: "lost"`.
-- No rate limiting, no audit log beyond the application log and spawn records.
+- No rate limiting. The audit log is append-only by how it is written, not
+  tamper-evident: whoever can write the data directory can edit it.
 
 Left out on purpose, compared with the original service: the OAuth 2.1
 authorization server (its password form had no lockout and its tokens were

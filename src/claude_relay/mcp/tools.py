@@ -1,9 +1,9 @@
 """The MCP tool registry.
 
-Each tool declares its argument model, whether it is owner-only, and a
-handler. The JSON schema advertised to clients is generated from the argument
-model, and the README tool table is generated from this registry, so the
-three cannot drift apart.
+Each tool declares its argument model, who may call it, and a handler. The
+JSON schema advertised to clients is generated from the argument model, and
+the README tool table is generated from this registry, so the three cannot
+drift apart.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from claude_relay.auth import Principal
 from claude_relay.backends import MemoryBackend
 from claude_relay.errors import NotFoundError
 from claude_relay.routes.deps import parse_since
-from claude_relay.routes.messages import resolve_sender
+from claude_relay.scopes import Capability
 from claude_relay.services import Services
 from claude_relay.spawn import SpawnModel
 from claude_relay.storage.messages import BROADCAST
@@ -54,7 +54,7 @@ class PostMessageArgs(_Args):
     thread: Name
     content: str = Field(min_length=1)
     sender: Name | None = Field(
-        default=None, alias="from", description="your identifier (owner tokens only)"
+        default=None, alias="from", description="your identifier (owner token only)"
     )
     to: str = Field(
         default=BROADCAST,
@@ -88,6 +88,13 @@ class Tool(Generic[ArgsT]):
     arguments: type[ArgsT]
     owner_only: bool
     handler: Callable[[Services, Principal, ArgsT], Awaitable[dict[str, Any]]]
+    capability: Capability | None = None
+    """A scoped token must hold this to see or call the tool."""
+
+    def available_to(self, principal: Principal) -> bool:
+        if principal.is_owner:
+            return True
+        return not self.owner_only and (self.capability is None or principal.has(self.capability))
 
     def describe(self) -> dict[str, Any]:
         """The tool as advertised in ``tools/list``."""
@@ -104,16 +111,14 @@ class Tool(Generic[ArgsT]):
 
 
 async def _list_threads(services: Services, principal: Principal, _: NoArgs) -> dict[str, Any]:
-    threads = [t for t in services.messages.list_threads() if principal.can_access(t.name)]
-    return {"threads": [t.to_dict() for t in threads]}
+    return {"threads": [t.to_dict() for t in services.threads.list_threads(principal)]}
 
 
 async def _read_thread(
     services: Services, principal: Principal, args: ReadThreadArgs
 ) -> dict[str, Any]:
-    principal.require_thread(args.thread)
-    page = services.messages.list_messages(
-        args.thread, since=parse_since(args.since), limit=args.limit
+    page = services.threads.list_messages(
+        principal, args.thread, since=parse_since(args.since), limit=args.limit
     )
     return {
         "thread": args.thread,
@@ -126,17 +131,16 @@ async def _read_thread(
 async def _read_message(
     services: Services, principal: Principal, args: ReadMessageArgs
 ) -> dict[str, Any]:
-    principal.require_thread(args.thread)
-    return services.messages.read(args.thread, args.filename).to_dict()
+    return services.threads.read(principal, args.thread, args.filename).to_dict()
 
 
 async def _post_message(
     services: Services, principal: Principal, args: PostMessageArgs
 ) -> dict[str, Any]:
-    principal.require_thread(args.thread)
-    message = services.messages.post(
-        thread=args.thread,
-        sender=resolve_sender(principal, args.sender),
+    message = services.threads.post(
+        principal,
+        args.thread,
+        sender=args.sender,
         recipient=args.to,
         body=args.content,
         in_reply_to=args.in_reply_to,
@@ -144,8 +148,8 @@ async def _post_message(
     return message.to_dict(include_body=False)
 
 
-async def _agents_active(services: Services, _: Principal, __: NoArgs) -> dict[str, Any]:
-    records = services.agents.list_active()
+async def _agents_active(services: Services, principal: Principal, _: NoArgs) -> dict[str, Any]:
+    records = services.agent_access.list(principal, active=True)
     return {"count": len(records), "agents": [r.to_dict() for r in records]}
 
 
@@ -184,6 +188,7 @@ THREAD_TOOLS: tuple[Tool[Any], ...] = (
         NoArgs,
         False,
         _list_threads,
+        Capability.THREADS_LIST,
     ),
     Tool(
         "relay_read_thread",
@@ -212,8 +217,9 @@ AGENTS_TOOL: Tool[Any] = Tool(
     "relay_agents_active",
     "List agents that sent a heartbeat inside the active window.",
     NoArgs,
-    True,
+    False,
     _agents_active,
+    Capability.AGENTS_READ,
 )
 SPAWN_TOOL: Tool[Any] = Tool(
     "relay_spawn",
@@ -254,10 +260,8 @@ def registered_tools(services: Services) -> list[Tool[Any]]:
 
 
 def tools_for(services: Services, principal: Principal) -> list[Tool[Any]]:
-    """Tools the caller may see and call. Guests get the thread tools only."""
-    return [
-        tool for tool in registered_tools(services) if principal.is_owner or not tool.owner_only
-    ]
+    """Tools the caller may see and call, given its scope and capabilities."""
+    return [tool for tool in registered_tools(services) if tool.available_to(principal)]
 
 
 def markdown_table() -> str:
@@ -270,6 +274,11 @@ def markdown_table() -> str:
             f"`{name}`" if name in required else f"`{name}`?"
             for name in schema.get("properties", {})
         )
-        scope = "owner" if tool.owner_only else "owner, guest"
+        if tool.owner_only:
+            scope = "owner"
+        elif tool.capability is None:
+            scope = "owner, token"
+        else:
+            scope = f"owner, token with `{tool.capability.value}`"
         lines.append(f"| `{tool.name}` | {scope} | {arguments or '-'} | {tool.description} |")
     return "\n".join(lines)

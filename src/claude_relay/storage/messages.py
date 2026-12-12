@@ -2,7 +2,9 @@
 
 Layout: ``<threads_dir>/<thread>/<sender>-<utc timestamp>-<suffix>.md``.
 Each file starts with a small ``key: value`` header block followed by the
-message body.
+message body. The header is written by the relay: ``token_id`` is the id of
+the token that made the request, so a reader can tell who really wrote a
+message whatever its ``from`` field says.
 """
 
 from __future__ import annotations
@@ -52,6 +54,12 @@ class Message:
     timestamp: datetime
     in_reply_to: str | None
     body: str
+    token_id: str | None = None
+    """Id of the token that wrote the message; ``None`` for files written before 0.2."""
+
+    @property
+    def is_direct(self) -> bool:
+        return self.recipient != BROADCAST
 
     def to_dict(self, *, include_body: bool = True) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -61,11 +69,15 @@ class Message:
             "to": self.recipient,
             "timestamp": format_timestamp(self.timestamp),
             "in_reply_to": self.in_reply_to,
+            "token_id": self.token_id,
             "size": len(self.body.encode("utf-8")),
         }
         if include_body:
             data["content"] = self.body
         return data
+
+
+Visible = Callable[[Message], bool]
 
 
 @dataclass(frozen=True)
@@ -113,9 +125,12 @@ class MessageStore:
         recipient: str,
         body: str,
         in_reply_to: str | None = None,
+        token_id: str | None = None,
     ) -> Message:
         """Write a new message and return it. Never overwrites an existing file."""
         require_name(thread, "thread name")
+        if token_id is not None:
+            require_name(token_id, "token id")
         require_name(sender, "sender")
         if recipient != BROADCAST:
             require_name(recipient, "recipient")
@@ -137,6 +152,8 @@ class MessageStore:
         ]
         if in_reply_to is not None:
             headers.append(f"in_reply_to: {in_reply_to}")
+        if token_id is not None:
+            headers.append(f"token_id: {token_id}")
         text = "---\n" + "\n".join(headers) + "\n---\n\n" + body
 
         stamp = timestamp.astimezone(UTC).strftime("%Y%m%dT%H%M%S%fZ")
@@ -155,17 +172,39 @@ class MessageStore:
                 timestamp=timestamp,
                 in_reply_to=in_reply_to,
                 body=body,
+                token_id=token_id,
             )
         raise RelayError("could not allocate a unique message filename")
 
-    def list_threads(self) -> list[ThreadInfo]:
+    def list_threads(
+        self,
+        *,
+        include: Callable[[str], bool] | None = None,
+        visible: Visible | None = None,
+    ) -> list[ThreadInfo]:
+        """Summarise threads.
+
+        ``include`` selects threads by name; a thread it rejects is not
+        opened at all. ``visible`` selects messages inside the included
+        threads, so counts and activity times cover only what the caller may
+        read.
+        """
         if not self._threads_dir.is_dir():
             return []
         result = []
         for entry in sorted(self._threads_dir.iterdir()):
             if not entry.is_dir() or not _THREAD_RE.fullmatch(entry.name):
                 continue
-            mtimes = [path.stat().st_mtime for path in _message_paths(entry)]
+            if include is not None and not include(entry.name):
+                continue
+            paths = _message_paths(entry)
+            if visible is not None:
+                paths = [
+                    path
+                    for path in paths
+                    if (message := _load(entry.name, path)) is not None and visible(message)
+                ]
+            mtimes = [path.stat().st_mtime for path in paths]
             result.append(
                 ThreadInfo(
                     name=entry.name,
@@ -182,6 +221,7 @@ class MessageStore:
         since: datetime | None = None,
         sender: str | None = None,
         limit: int = 50,
+        visible: Visible | None = None,
     ) -> MessagePage:
         """Return messages strictly newer than ``since``, optionally by sender.
 
@@ -200,6 +240,8 @@ class MessageStore:
             if since is not None and message.timestamp <= since:
                 continue
             if sender is not None and message.sender != sender:
+                continue
+            if visible is not None and not visible(message):
                 continue
             matching.append(message)
         matching.sort(key=lambda m: (m.timestamp, m.filename))
@@ -246,4 +288,5 @@ def _load(thread: str, path: Path) -> Message | None:
         timestamp=timestamp,
         in_reply_to=headers.get("in_reply_to"),
         body=text[match.end() :],
+        token_id=headers.get("token_id"),
     )

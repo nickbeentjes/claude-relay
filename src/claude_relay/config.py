@@ -2,7 +2,9 @@
 
 There are no host-specific defaults: nothing here names a home directory, a
 hostname or another service. The only required variable is the owner token,
-and the service refuses to start without one.
+and the service refuses to start without one. There is no built-in or
+fallback secret anywhere: a missing, short, placeholder or low-variety token
+is a start-up error.
 """
 
 from __future__ import annotations
@@ -14,7 +16,31 @@ from datetime import timedelta
 from importlib import resources
 from pathlib import Path
 
+from claude_relay.errors import InvalidInputError
+from claude_relay.scopes import CompartmentPolicy, require_compartment
+
 MIN_TOKEN_LENGTH = 32
+MIN_DISTINCT_CHARACTERS = 10
+# Substrings of values people paste from examples and tutorials. A token that
+# contains one was not generated, whatever its length.
+PLACEHOLDER_FRAGMENTS = (
+    "letmein",
+    "changeme",
+    "change-me",
+    "change_me",
+    "placeholder",
+    "password",
+    "example",
+    "replace",
+    "your-token",
+    "your_token",
+    "secret",
+    "dev-token",
+    "test-token",
+    "xxxxxxxx",
+    "00000000",
+    "12345678",
+)
 _TRUE = frozenset({"1", "true", "yes", "on"})
 _FALSE = frozenset({"0", "false", "no", "off", ""})
 
@@ -41,7 +67,9 @@ class Settings:
     data_dir: Path
     host: str
     port: int
-    guests_file: Path
+    tokens_file: Path
+    audit_file: Path
+    compartments: CompartmentPolicy
     max_message_bytes: int
     max_body_bytes: int
     active_window: timedelta
@@ -54,18 +82,16 @@ class Settings:
         """Build settings from ``env`` (default: the process environment)."""
         source = os.environ if env is None else env
 
-        owner_token = source.get("RELAY_OWNER_TOKEN", "")
-        if len(owner_token) < MIN_TOKEN_LENGTH or any(c.isspace() for c in owner_token):
-            raise ConfigError(
-                f"RELAY_OWNER_TOKEN must be set to at least {MIN_TOKEN_LENGTH} "
-                "non-whitespace characters (generate one with `claude-relay token`)"
-            )
+        owner_token = require_real_secret(source.get("RELAY_OWNER_TOKEN", ""), "RELAY_OWNER_TOKEN")
 
         data_dir = Path(source.get("RELAY_DATA_DIR", "data")).expanduser().resolve()
-        guests_raw = source.get("RELAY_GUESTS_FILE", "")
-        guests_file = (
-            Path(guests_raw).expanduser().resolve() if guests_raw else data_dir / "guests.json"
-        )
+        if source.get("RELAY_GUESTS_FILE", ""):
+            raise ConfigError(
+                "RELAY_GUESTS_FILE is no longer read: guest tokens were replaced by scoped "
+                "tokens (`claude-relay tokens issue`); reissue them and remove the variable"
+            )
+        tokens_file = _path(source, "RELAY_TOKENS_FILE", data_dir / "tokens.json")
+        audit_file = _path(source, "RELAY_AUDIT_FILE", data_dir / "audit.jsonl")
 
         max_message_bytes = _int(source, "RELAY_MAX_MESSAGE_BYTES", 262_144, minimum=1)
         max_body_bytes = _int(source, "RELAY_MAX_BODY_BYTES", 1_048_576, minimum=1024)
@@ -81,7 +107,9 @@ class Settings:
             data_dir=data_dir,
             host=source.get("RELAY_HOST", "127.0.0.1"),
             port=_int(source, "RELAY_PORT", 8080, minimum=1, maximum=65535),
-            guests_file=guests_file,
+            tokens_file=tokens_file,
+            audit_file=audit_file,
+            compartments=_compartments(source),
             max_message_bytes=max_message_bytes,
             max_body_bytes=max_body_bytes,
             active_window=timedelta(
@@ -91,6 +119,46 @@ class Settings:
             memory_url=memory_url,
             memory_token=source.get("RELAY_MEMORY_TOKEN") or None,
         )
+
+
+def require_real_secret(value: str, key: str) -> str:
+    """Return ``value`` if it could be a generated secret; raise ``ConfigError`` if not."""
+    if len(value) < MIN_TOKEN_LENGTH or any(c.isspace() for c in value):
+        raise ConfigError(
+            f"{key} must be set to at least {MIN_TOKEN_LENGTH} "
+            "non-whitespace characters (generate one with `claude-relay token`)"
+        )
+    lowered = value.lower()
+    if any(fragment in lowered for fragment in PLACEHOLDER_FRAGMENTS):
+        raise ConfigError(
+            f"{key} looks like a placeholder, not a generated secret "
+            "(generate one with `claude-relay token`)"
+        )
+    if len(set(value)) < MIN_DISTINCT_CHARACTERS:
+        raise ConfigError(
+            f"{key} has too little variety to be a generated secret "
+            "(generate one with `claude-relay token`)"
+        )
+    return value
+
+
+def _path(source: Mapping[str, str], key: str, default: Path) -> Path:
+    raw = source.get(key, "")
+    return Path(raw).expanduser().resolve() if raw else default
+
+
+def _compartments(source: Mapping[str, str]) -> CompartmentPolicy:
+    try:
+        default = require_compartment(source.get("RELAY_DEFAULT_COMPARTMENT", "") or "main")
+        raw_owners = source.get("RELAY_OWNER_COMPARTMENTS", "")
+        owners = frozenset(
+            require_compartment(item.strip()) for item in raw_owners.split(",") if item.strip()
+        )
+    except InvalidInputError as exc:
+        raise ConfigError(
+            f"RELAY_DEFAULT_COMPARTMENT / RELAY_OWNER_COMPARTMENTS: {exc.message}"
+        ) from exc
+    return CompartmentPolicy(default=default, owners=owners or frozenset({default}))
 
 
 def default_spawn_settings_file() -> Path:

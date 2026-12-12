@@ -30,7 +30,7 @@ _BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
 PROTECTED_ROUTERS = (
     (messages.router, require_principal),
     (mcp.router, require_principal),
-    (agents.router, require_owner),
+    (agents.router, require_principal),
     (transcript.router, require_owner),
     (records.router, require_owner),
     (spawn.router, require_owner),

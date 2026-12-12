@@ -183,7 +183,7 @@ how much of a guess was correct through response timing. *live* fixed the main
 token check (line 197) but not the other two.
 
 **Fix.** One comparison path: SHA-256 digests compared with
-`hmac.compare_digest`; every guest record is compared before returning.
+`hmac.compare_digest`; every token record is compared before returning.
 
 **Test.** `test_token_comparison_is_constant_time`.
 
@@ -467,3 +467,13 @@ commands.
   race deterministically instead.
 - Timing behaviour of the token comparison is asserted structurally (which
   function is called, on what), not measured.
+
+## Later change: scoped tokens (0.2)
+
+The guest tokens described above were replaced by scoped tokens
+(`tokens.py`, `scopes.py`, `access.py`, `audit.py`); the design is in
+[SCOPES.md](SCOPES.md). Where this document says "guest", read "scoped
+token". Test names cited above still exist and now exercise the scoped-token
+code. Two behaviours changed on purpose: a thread outside a token's grants
+answers 404 "not found" where a guest got 403, and the agent registry is open
+to scoped tokens that hold `agents:read` / `agents:write`.

@@ -13,6 +13,7 @@ import contextlib
 import fcntl
 import os
 import secrets
+from collections.abc import Iterator
 from pathlib import Path
 
 _FILE_MODE = 0o600
@@ -74,6 +75,18 @@ def create_exclusive(target: Path, text: str) -> None:
     finally:
         temp.unlink(missing_ok=True)
     _fsync_dir(target.parent)
+
+
+@contextlib.contextmanager
+def exclusive_lock(target: Path) -> Iterator[None]:
+    """Hold an exclusive lock on ``<target>.lock`` for a read-modify-write of ``target``."""
+    ensure_dir(target.parent)
+    fd = os.open(target.with_name(target.name + ".lock"), os.O_WRONLY | os.O_CREAT, _FILE_MODE)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
 
 
 def append_line(target: Path, line: str) -> None:

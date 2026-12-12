@@ -9,9 +9,9 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from claude_relay.auth import Authenticator, Scope
-from claude_relay.guests import GuestStore
+from claude_relay.tokens import TokenStore
 
-from .conftest import OWNER_TOKEN, FakeClock, auth
+from .conftest import OWNER_TOKEN, POLICY, SHARED_GRANTS, FakeClock, auth, issue
 
 # Written by hand on purpose: this table is the specification, and the test
 # below fails if the application gains a route that is not listed here.
@@ -24,10 +24,10 @@ EXPECTED_SCOPES = {
     ("POST", "/threads/{thread}/messages"): "any",
     ("POST", "/mcp"): "any",
     ("GET", "/mcp"): "any",
-    ("POST", "/agents/register"): "owner",
-    ("POST", "/agents/heartbeat"): "owner",
-    ("GET", "/agents"): "owner",
-    ("GET", "/agents/{identifier}"): "owner",
+    ("POST", "/agents/register"): "any",
+    ("POST", "/agents/heartbeat"): "any",
+    ("GET", "/agents"): "any",
+    ("GET", "/agents/{identifier}"): "any",
     ("POST", "/transcript/turns"): "owner",
     ("GET", "/transcript/turns"): "owner",
     ("GET", "/transcript/summary"): "owner",
@@ -120,23 +120,29 @@ def test_whoami_reports_scope(
     assert client.get("/whoami", headers=owner).json() == {
         "scope": "owner",
         "name": "owner",
-        "threads": "*",
+        "token_id": "owner",
+        "client": False,
+        "grants": "*",
     }
-    assert client.get("/whoami", headers=guest).json() == {
-        "scope": "guest",
+    mine = client.get("/whoami", headers=guest).json()
+    assert mine["token_id"].startswith("tok_")
+    assert mine == {
+        "scope": "token",
         "name": "guest-visitor",
-        "threads": ["shared"],
+        "token_id": mine["token_id"],
+        "client": False,
+        "grants": sorted(SHARED_GRANTS),
     }
 
 
 def test_token_comparison_is_constant_time(
-    guest_store: GuestStore, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+    token_store: TokenStore, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Every candidate is compared with hmac.compare_digest, never with ``==``."""
     import hmac
 
-    token = guest_store.add("visitor", ["shared"], None)
-    guest_store.add("other", ["shared"], None)
+    _, token = token_store.issue("visitor", SHARED_GRANTS, client=False, ttl=None)
+    token_store.issue("other", SHARED_GRANTS, client=False, ttl=None)
     compared: list[tuple[str, str]] = []
     real = hmac.compare_digest
 
@@ -145,41 +151,52 @@ def test_token_comparison_is_constant_time(
         return real(a, b)
 
     monkeypatch.setattr("claude_relay.auth.hmac.compare_digest", recording)
-    authenticator = Authenticator(OWNER_TOKEN, guest_store, clock)
+    authenticator = Authenticator(OWNER_TOKEN, token_store, clock, POLICY)
     assert authenticator.authenticate("nope") is None
-    assert len(compared) == 3, "owner digest and both guest digests are all compared"
+    assert len(compared) == 3, "owner digest and both token digests are all compared"
     assert all(len(a) == len(b) == 64 for a, b in compared), "fixed-length digests only"
     principal = authenticator.authenticate(token)
     assert principal is not None
-    assert principal.scope is Scope.GUEST
+    assert principal.scope is Scope.TOKEN
 
 
-def test_guest_token_expires(client: TestClient, guest_store: GuestStore, clock: FakeClock) -> None:
-    headers = auth(guest_store.add("brief", ["shared"], timedelta(hours=1)))
+def test_guest_token_expires(client: TestClient, token_store: TokenStore, clock: FakeClock) -> None:
+    headers = issue(token_store, "brief", SHARED_GRANTS, ttl=timedelta(hours=1))
     assert client.get("/whoami", headers=headers).status_code == 200
     clock.advance(hours=1)
     assert client.get("/whoami", headers=headers).status_code == 401
 
 
 def test_revoked_guest_is_rejected_without_restart(
-    client: TestClient, guest_store: GuestStore, guest: dict[str, str]
+    client: TestClient, token_store: TokenStore, guest: dict[str, str]
 ) -> None:
     assert client.get("/whoami", headers=guest).status_code == 200
-    assert guest_store.revoke("visitor") == 1
+    assert [r.name for r in token_store.revoke("guest-visitor")] == ["guest-visitor"]
     assert client.get("/whoami", headers=guest).status_code == 401
 
 
-@pytest.mark.parametrize("content", ["not json", "[]", '{"abc": {"name": "x"}}'])
+@pytest.mark.parametrize(
+    "content",
+    [
+        "not json",
+        "[]",
+        '{"version": 2, "tokens": []}',
+        '{"version": 1, "tokens": {}}',
+        '{"version": 1, "tokens": [{"name": "x"}]}',
+    ],
+)
 def test_corrupt_guest_store_fails_closed(
-    client: TestClient, guest_store: GuestStore, guest: dict[str, str], content: str
+    client: TestClient, token_store: TokenStore, guest: dict[str, str], content: str
 ) -> None:
-    guest_store._path.write_text(content)
+    token_store._path.write_text(content)
     assert client.get("/whoami", headers=guest).status_code == 401
     assert client.get("/whoami", headers=auth(OWNER_TOKEN)).status_code == 200
 
 
-def test_guest_store_keeps_only_a_digest(guest_store: GuestStore) -> None:
-    token = guest_store.add("visitor", ["shared"], None)
-    assert token.startswith("crg_")
-    assert token not in guest_store._path.read_text()
-    assert guest_store._path.stat().st_mode & 0o077 == 0
+def test_token_store_keeps_only_a_digest(token_store: TokenStore) -> None:
+    _, token = token_store.issue("visitor", SHARED_GRANTS, client=False, ttl=None)
+    assert token.startswith("crt_")
+    stored = token_store._path.read_text()
+    assert token not in stored
+    assert token.removeprefix("crt_") not in stored
+    assert token_store._path.stat().st_mode & 0o077 == 0

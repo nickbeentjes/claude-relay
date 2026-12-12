@@ -246,11 +246,11 @@ class TestGuestScope:
             "shared"
         ]
         assert client.get("/threads/shared/messages", headers=guest).status_code == 200
-        assert client.get("/threads/private/messages", headers=guest).status_code == 403
+        assert client.get("/threads/private/messages", headers=guest).status_code == 404
         url = f"/threads/private/messages/{private['filename']}"
-        assert client.get(url, headers=guest).status_code == 403
+        assert client.get(url, headers=guest).status_code == 404
         denied = client.post("/threads/private/messages", headers=guest, json={"content": "x"})
-        assert denied.status_code == 403
+        assert denied.status_code == 404
 
     def test_guest_cannot_choose_its_sender_name(
         self, client: TestClient, guest: dict[str, str]

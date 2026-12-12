@@ -1,4 +1,4 @@
-"""Threads and messages. Open to the owner and, for their own threads, guests."""
+"""Threads and messages. Open to the owner and, within their grants, scoped tokens."""
 
 from __future__ import annotations
 
@@ -7,8 +7,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, Path, Query
 from pydantic import BaseModel, ConfigDict, Field
 
-from claude_relay.auth import AnyPrincipal, Principal, require_principal
-from claude_relay.errors import ForbiddenError, InvalidInputError
+from claude_relay.auth import AnyPrincipal, require_principal
 from claude_relay.routes.deps import ServicesDep, parse_since
 from claude_relay.storage.messages import BROADCAST
 from claude_relay.validation import MESSAGE_FILENAME_PATTERN, NAME_PATTERN, MessageFilename, Name
@@ -23,22 +22,11 @@ class MessageIn(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     sender: Name | None = Field(
-        default=None, alias="from", description="Required for the owner; fixed for a guest."
+        default=None, alias="from", description="Required for the owner; fixed for a scoped token."
     )
     to: str = Field(default=BROADCAST, pattern=r"^(\*|[A-Za-z0-9][A-Za-z0-9._-]{0,63})$")
     content: str = Field(min_length=1)
     in_reply_to: MessageFilename | None = None
-
-
-def resolve_sender(principal: Principal, requested: str | None) -> str:
-    """The owner names the sender; a guest always posts under its own name."""
-    if principal.is_owner:
-        if requested is None:
-            raise InvalidInputError("'from' is required")
-        return requested
-    if requested is not None and requested != principal.name:
-        raise ForbiddenError("a guest token cannot post under another name")
-    return principal.name
 
 
 @router.get("/whoami")
@@ -47,14 +35,15 @@ def whoami(principal: AnyPrincipal) -> dict[str, Any]:
     return {
         "scope": principal.scope.value,
         "name": principal.name,
-        "threads": "*" if principal.threads is None else sorted(principal.threads),
+        "token_id": principal.token_id,
+        "client": principal.client,
+        "grants": "*" if principal.grants is None else sorted(principal.grant_strings),
     }
 
 
 @router.get("/threads")
 def list_threads(principal: AnyPrincipal, services: ServicesDep) -> dict[str, Any]:
-    threads = [t for t in services.messages.list_threads() if principal.can_access(t.name)]
-    return {"threads": [t.to_dict() for t in threads]}
+    return {"threads": [t.to_dict() for t in services.threads.list_threads(principal)]}
 
 
 @router.get("/threads/{thread}/messages")
@@ -69,9 +58,8 @@ def list_messages(
     limit: Annotated[int, Query(ge=1, le=500)] = 50,
     full: Annotated[bool, Query(description="include message content")] = True,
 ) -> dict[str, Any]:
-    principal.require_thread(thread)
-    page = services.messages.list_messages(
-        thread, since=parse_since(since), sender=sender, limit=limit
+    page = services.threads.list_messages(
+        principal, thread, since=parse_since(since), sender=sender, limit=limit
     )
     return {
         "thread": thread,
@@ -85,18 +73,17 @@ def list_messages(
 def read_message(
     thread: ThreadPath, filename: FilenamePath, principal: AnyPrincipal, services: ServicesDep
 ) -> dict[str, Any]:
-    principal.require_thread(thread)
-    return services.messages.read(thread, filename).to_dict()
+    return services.threads.read(principal, thread, filename).to_dict()
 
 
 @router.post("/threads/{thread}/messages", status_code=201)
 def post_message(
     thread: ThreadPath, body: MessageIn, principal: AnyPrincipal, services: ServicesDep
 ) -> dict[str, Any]:
-    principal.require_thread(thread)
-    message = services.messages.post(
-        thread=thread,
-        sender=resolve_sender(principal, body.sender),
+    message = services.threads.post(
+        principal,
+        thread,
+        sender=body.sender,
         recipient=body.to,
         body=body.content,
         in_reply_to=body.in_reply_to,

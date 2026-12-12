@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import re
+import secrets
 from pathlib import Path
 
 import pytest
@@ -11,7 +13,7 @@ from claude_relay import __version__, cli
 from claude_relay.mcp.tools import ALL_TOOLS, markdown_table
 
 ROOT = Path(__file__).resolve().parents[1]
-TOKEN = "cli-test-token-0123456789abcdefghij"
+TOKEN = secrets.token_urlsafe(32)
 
 
 @pytest.fixture
@@ -30,41 +32,103 @@ def test_token_command_prints_a_usable_token(capsys: pytest.CaptureFixture[str])
     assert len(capsys.readouterr().out.strip()) >= 32
 
 
-def test_guest_lifecycle(env_file: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    base = ["--env-file", str(env_file), "guest"]
+def test_token_lifecycle(env_file: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    base = ["--env-file", str(env_file), "tokens"]
     assert cli.main([*base, "list"]) == 0
-    assert capsys.readouterr().out == "no guests\n"
-    assert cli.main([*base, "add", "visitor", "--threads", "shared, design", "--days", "0"]) == 0
-    added = capsys.readouterr().out
-    token = re.search(r"token:\s+(crg_\S+)", added)
-    assert token is not None
-    assert "expires: never" in added
-    assert cli.main([*base, "add", "brief", "--threads", "shared"]) == 0
-    capsys.readouterr()
+    assert capsys.readouterr().out == "no tokens\n"
+
+    grants = ["--grant", "read:client-acme/*", "--grant", "write:client-acme/*"]
+    assert cli.main([*base, "issue", "acme-server", *grants, "--client", "--days", "7"]) == 0
+    issued = capsys.readouterr().out
+    first = re.search(r"token:\s+(crt_\S+)", issued)
+    token_id = re.search(r"id:\s+(tok_[0-9a-f]{12})", issued)
+    assert first is not None
+    assert token_id is not None
+    assert "client:  yes" in issued
+    assert "expires: 2" in issued
+
+    assert cli.main([*base, "issue", "listener", "--grant", "read:main/*"]) == 0
+    assert "expires: never" in capsys.readouterr().out
+
     assert cli.main([*base, "list"]) == 0
     listing = capsys.readouterr().out
-    assert "visitor\tshared,design\texpires never" in listing
-    assert "brief\tshared\texpires 2" in listing
-    assert token.group(1) not in listing
-    assert cli.main([*base, "revoke", "visitor"]) == 0
+    line = next(row for row in listing.splitlines() if row.startswith(token_id.group(1)))
+    assert line.split("\t")[1:4] == [
+        "acme-server",
+        "client",
+        "read:client-acme/*,write:client-acme/*",
+    ]
+    assert "last used never" in line
+    assert "\tlistener\tagent\tread:main/*\t" in listing
+    assert "crt_" not in listing, "list never shows a token value"
+
+    assert cli.main([*base, "rotate", token_id.group(1)]) == 0
+    rotated = capsys.readouterr().out
+    second = re.search(r"token:\s+(crt_\S+)", rotated)
+    assert second is not None
+    assert second.group(1) != first.group(1)
+    assert token_id.group(1) in rotated, "rotation keeps the id"
+
+    assert cli.main([*base, "revoke", "acme-server"]) == 0
     assert "revoked 1 token(s)" in capsys.readouterr().out
+    assert cli.main([*base, "revoke", "acme-server"]) == 0
+    assert "revoked 0 token(s)" in capsys.readouterr().out
+
+    data = env_file.parent / "data"
+    stored = (data / "tokens.json").read_text()
+    audit = (data / "audit.jsonl").read_text()
+    for value in (first.group(1), second.group(1)):
+        assert value not in stored
+        assert value not in audit
+    actions = [json.loads(row)["action"].split()[0] for row in audit.splitlines()]
+    assert actions == ["token.issue", "token.issue", "token.rotate", "token.revoke"]
+
+
+def test_list_shows_last_use_from_the_audit_log(
+    env_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base = ["--env-file", str(env_file), "tokens"]
+    assert cli.main([*base, "issue", "listener", "--grant", "read:main/*"]) == 0
+    token_id = re.search(r"id:\s+(tok_[0-9a-f]{12})", capsys.readouterr().out)
+    assert token_id is not None
+    audit = env_file.parent / "data" / "audit.jsonl"
+    stamp = "2026-03-01T00:00:00.000000+00:00"
+    with audit.open("a") as handle:
+        handle.write("not json\n[1]\n")
+        handle.write(json.dumps({"ts": stamp, "token_id": token_id.group(1)}) + "\n")
+    assert cli.main([*base, "list"]) == 0
+    assert f"last used {stamp}" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
     "arguments",
     [
-        ["add", "bad/name", "--threads", "shared"],
-        ["add", "visitor", "--threads", "../x"],
-        ["add", "visitor", "--threads", ","],
-        ["add", "x" * 59, "--threads", "shared"],
-        ["add", "visitor", "--threads", "shared", "--days", "-1"],
+        ["issue", "bad/name", "--grant", "read:shared"],
+        ["issue", "visitor"],
+        ["issue", "visitor", "--grant", "read:../x"],
+        ["issue", "visitor", "--grant", "admin:shared"],
+        ["issue", "visitor", "--grant", "read:Client-Acme/*"],
+        ["issue", "visitor", "--grant", "read:client-acme/**"],
+        ["issue", "owner", "--grant", "read:shared"],
+        ["issue", "visitor", "--grant", "read:shared", "--days", "-1"],
+        ["issue", "visitor", "--grant", "read:main/*", "--client"],
+        ["issue", "visitor", "--grant", "read:shared", "--client"],
+        ["issue", "visitor", *[x for n in range(65) for x in ("--grant", f"read:t{n}")]],
+        ["rotate", "tok_000000000000"],
     ],
 )
-def test_guest_add_rejects_bad_input(
+def test_token_commands_reject_bad_input(
     env_file: Path, capsys: pytest.CaptureFixture[str], arguments: list[str]
 ) -> None:
-    assert cli.main(["--env-file", str(env_file), "guest", *arguments]) == 2
+    assert cli.main(["--env-file", str(env_file), "tokens", *arguments]) == 2
     assert capsys.readouterr().err.startswith("error: ")
+
+
+def test_issue_refuses_a_duplicate_name(env_file: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    base = ["--env-file", str(env_file), "tokens", "issue", "visitor", "--grant", "read:shared"]
+    assert cli.main(base) == 0
+    assert cli.main(base) == 2
+    assert "already exists" in capsys.readouterr().err
 
 
 def test_serve_refuses_to_start_without_a_token(

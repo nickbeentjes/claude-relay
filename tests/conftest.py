@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import secrets
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -12,9 +13,13 @@ from fastapi.testclient import TestClient
 
 from claude_relay.app import create_app
 from claude_relay.config import Settings
-from claude_relay.guests import GuestStore
+from claude_relay.scopes import CompartmentPolicy
+from claude_relay.tokens import TokenStore
 
-OWNER_TOKEN = "owner-token-for-tests-0123456789abcdef"
+# Generated per run: no token-shaped literal lives in the repository.
+OWNER_TOKEN = secrets.token_urlsafe(32)
+POLICY = CompartmentPolicy(default="main", owners=frozenset({"main", "hq"}))
+SHARED_GRANTS = ["read:shared", "write:shared", "threads:list"]
 START = datetime(2026, 3, 1, 0, 0, 0, tzinfo=UTC)
 
 AppFactory = Callable[..., FastAPI]
@@ -44,7 +49,11 @@ def clock() -> FakeClock:
 
 @pytest.fixture
 def base_env(tmp_path: Path) -> dict[str, str]:
-    return {"RELAY_OWNER_TOKEN": OWNER_TOKEN, "RELAY_DATA_DIR": str(tmp_path / "data")}
+    return {
+        "RELAY_OWNER_TOKEN": OWNER_TOKEN,
+        "RELAY_DATA_DIR": str(tmp_path / "data"),
+        "RELAY_OWNER_COMPARTMENTS": "main,hq",
+    }
 
 
 @pytest.fixture
@@ -73,11 +82,28 @@ def owner() -> dict[str, str]:
 
 
 @pytest.fixture
-def guest_store(base_env: dict[str, str], clock: FakeClock) -> GuestStore:
-    return GuestStore(Path(base_env["RELAY_DATA_DIR"]) / "guests.json", clock)
+def token_store(base_env: dict[str, str], clock: FakeClock) -> TokenStore:
+    return TokenStore(Path(base_env["RELAY_DATA_DIR"]) / "tokens.json", clock, POLICY)
 
 
 @pytest.fixture
-def guest(guest_store: GuestStore) -> dict[str, str]:
-    """A guest named ``visitor`` with access to the thread ``shared`` only."""
-    return auth(guest_store.add("visitor", ["shared"], timedelta(days=1)))
+def audit_file(base_env: dict[str, str]) -> Path:
+    return Path(base_env["RELAY_DATA_DIR"]) / "audit.jsonl"
+
+
+def issue(
+    store: TokenStore,
+    name: str,
+    grants: list[str],
+    *,
+    client: bool = False,
+    ttl: timedelta | None = None,
+) -> dict[str, str]:
+    """Issue a token and return the headers that present it."""
+    return auth(store.issue(name, grants, client=client, ttl=ttl)[1])
+
+
+@pytest.fixture
+def guest(token_store: TokenStore) -> dict[str, str]:
+    """A scoped token named ``guest-visitor`` with access to the thread ``shared`` only."""
+    return issue(token_store, "guest-visitor", SHARED_GRANTS, ttl=timedelta(days=1))

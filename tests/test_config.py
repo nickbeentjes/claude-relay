@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import secrets
 from datetime import timedelta
 from pathlib import Path
 
@@ -7,14 +8,17 @@ import pytest
 
 from claude_relay.config import ConfigError, Settings, default_spawn_settings_file, load_env_file
 
-TOKEN = "t" * 32
+TOKEN = secrets.token_urlsafe(32)
 
 
 def test_defaults_are_loopback_and_spawn_off(tmp_path: Path) -> None:
     settings = Settings.from_env({"RELAY_OWNER_TOKEN": TOKEN, "RELAY_DATA_DIR": str(tmp_path)})
     assert settings.host == "127.0.0.1"
     assert settings.port == 8080
-    assert settings.guests_file == tmp_path.resolve() / "guests.json"
+    assert settings.tokens_file == tmp_path.resolve() / "tokens.json"
+    assert settings.audit_file == tmp_path.resolve() / "audit.jsonl"
+    assert settings.compartments.default == "main"
+    assert settings.compartments.owners == frozenset({"main"})
     assert settings.active_window == timedelta(minutes=5)
     assert settings.spawn.enabled is False
     assert settings.spawn.skip_permissions is False

@@ -215,7 +215,7 @@ def test_guest_thread_tools_are_confined(
         result = call(client, guest, name, **arguments)
         assert result["isError"] is True, name
         assert (
-            "no access" in result["content"][0]["text"]
+            "not found" in result["content"][0]["text"]
             or "another name" in result["content"][0]["text"]
         )
 
