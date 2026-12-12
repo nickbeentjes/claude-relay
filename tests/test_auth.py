@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from claude_relay.auth import Authenticator, Scope
 from claude_relay.tokens import TokenStore
 
-from .conftest import OWNER_TOKEN, POLICY, SHARED_GRANTS, FakeClock, auth, issue
+from .conftest import OWNER_TOKEN, SHARED_GRANTS, FakeClock, auth, issue
 
 # Written by hand on purpose: this table is the specification, and the test
 # below fails if the application gains a route that is not listed here.
@@ -151,7 +151,7 @@ def test_token_comparison_is_constant_time(
         return real(a, b)
 
     monkeypatch.setattr("claude_relay.auth.hmac.compare_digest", recording)
-    authenticator = Authenticator(OWNER_TOKEN, token_store, clock, POLICY)
+    authenticator = Authenticator(OWNER_TOKEN, token_store, clock)
     assert authenticator.authenticate("nope") is None
     assert len(compared) == 3, "owner digest and both token digests are all compared"
     assert all(len(a) == len(b) == 64 for a, b in compared), "fixed-length digests only"

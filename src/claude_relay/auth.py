@@ -42,7 +42,9 @@ class Principal:
     token_id: str
     client: bool = False
     grants: Grants | None = None
-    """Parsed grants of a scoped token; ``None`` for the owner, meaning everything."""
+    """Parsed grants of a scoped token. The owner has none and needs none:
+    what the owner may do follows from ``scope``, never from this being unset,
+    so a scoped principal built without grants can do nothing."""
     grant_strings: tuple[str, ...] = ()
     """The grants as stored, for ``/whoami``."""
 
@@ -51,14 +53,20 @@ class Principal:
         return self.scope is Scope.OWNER
 
     def can(self, right: Right, thread: str, policy: CompartmentPolicy) -> bool:
-        return self.grants is None or self.grants.can(right, thread, policy)
+        if self.is_owner:
+            return True
+        return self.grants is not None and self.grants.can(right, thread, policy)
 
     def in_scope(self, thread: str, policy: CompartmentPolicy) -> bool:
         """True if the caller holds any grant at all that covers the thread."""
-        return self.grants is None or self.grants.in_scope(thread, policy)
+        if self.is_owner:
+            return True
+        return self.grants is not None and self.grants.in_scope(thread, policy)
 
     def has(self, capability: Capability) -> bool:
-        return self.grants is None or capability in self.grants.capabilities
+        if self.is_owner:
+            return True
+        return self.grants is not None and capability in self.grants.capabilities
 
     def require(self, capability: Capability) -> None:
         if not self.has(capability):
@@ -69,13 +77,10 @@ OWNER = Principal(scope=Scope.OWNER, name="owner", token_id=OWNER_TOKEN_ID)
 
 
 class Authenticator:
-    def __init__(
-        self, owner_token: str, tokens: TokenStore, clock: Clock, policy: CompartmentPolicy
-    ) -> None:
+    def __init__(self, owner_token: str, tokens: TokenStore, clock: Clock) -> None:
         self._owner_digest = token_digest(owner_token)
         self._tokens = tokens
         self._clock = clock
-        self._policy = policy
 
     def authenticate(self, token: str) -> Principal | None:
         """Return the principal for ``token``, or ``None`` if it is not valid.
@@ -84,27 +89,29 @@ class Authenticator:
         so the comparison takes the same time wherever the first difference
         is, and every stored record is checked before returning.
 
-        A ``client`` token whose stored grants reach an owner compartment is
-        refused here as well as at issue time, so editing the store by hand
-        cannot hand a client the owner's threads.
+        A ``client`` token is checked here against the same rules as at issue
+        time (:meth:`TokenStore.refusal_reason`): its stored grants must not
+        reach an owner compartment, and its name must not be another token's
+        name or an agent identifier registered by someone else. Editing the
+        store or the registry by hand therefore cannot hand a client the
+        owner's threads or another agent's direct messages.
         """
         presented = token_digest(token)
         if hmac.compare_digest(presented, self._owner_digest):
             return OWNER
         now = self._clock()
         found: Principal | None = None
-        for record in self._tokens.load():
+        records = self._tokens.load()
+        for record in records:
             matches = hmac.compare_digest(presented, record.digest)
             expired = record.expires_at is not None and to_utc(record.expires_at) <= now
             if not matches or expired:
                 continue
-            grants = record.parsed_grants()
-            if record.client and grants.reaches_owner_compartment(self._policy):
-                logger.error(
-                    "token %s is flagged client but holds an owner-compartment grant; refused",
-                    record.id,
-                )
+            reason = self._tokens.refusal_reason(record, records)
+            if reason is not None:
+                logger.error("token %s refused: %s", record.id, reason)
                 continue
+            grants = record.parsed_grants()
             found = Principal(
                 scope=Scope.TOKEN,
                 name=record.name,

@@ -8,6 +8,13 @@ Only the SHA-256 of a token is stored; the token itself is shown once, when
 it is issued or rotated. Tokens are 256 random bits, so an unsalted digest
 cannot be reversed by guessing. The file is re-read on every request, so
 issuing, rotating or revoking takes effect without a restart.
+
+**Names.** A token's name is the sender stamped on what it posts and the name
+direct messages are addressed to, so a name identifies one party. No two
+tokens share a name (compared ignoring case), and a ``client`` token can
+never carry a name that is an agent identifier somebody else registered.
+Both rules are applied when a token is issued or rotated and again every
+time it is presented (:meth:`TokenStore.refusal_reason`).
 """
 
 from __future__ import annotations
@@ -32,6 +39,7 @@ from pydantic import (
 
 from claude_relay.errors import ConflictError, InvalidInputError, NotFoundError
 from claude_relay.scopes import CompartmentPolicy, Grants, parse_grants
+from claude_relay.storage.agents import AgentRegistry
 from claude_relay.storage.fsio import exclusive_lock, write_atomic
 from claude_relay.timeutil import Clock
 from claude_relay.validation import Name, require_name
@@ -78,10 +86,40 @@ class TokenRecord(BaseModel):
 
 
 class TokenStore:
-    def __init__(self, path: Path, clock: Clock, policy: CompartmentPolicy) -> None:
+    def __init__(
+        self, path: Path, clock: Clock, policy: CompartmentPolicy, agents: AgentRegistry
+    ) -> None:
         self._path = path
         self._clock = clock
         self._policy = policy
+        self._agents = agents
+
+    def refusal_reason(self, record: TokenRecord, records: list[TokenRecord]) -> str | None:
+        """Why this stored token must not be accepted, or ``None`` if it may be.
+
+        These are the rules of :meth:`issue` applied again to what is on disk,
+        so a store or an agent registry that was edited by hand, or changed
+        after the token was issued, cannot hand a client something it could
+        not have been issued.
+        """
+        if not record.client:
+            return None
+        if record.parsed_grants().reaches_owner_compartment(self._policy):
+            return "it is flagged client but holds an owner-compartment grant"
+        folded = record.name.casefold()
+        if any(other.id != record.id and other.name.casefold() == folded for other in records):
+            return "it is flagged client and shares its name with another token"
+        if any(holder != record.id for holder in self._agents.holders_of(record.name)):
+            return "it is flagged client and its name is an agent identifier it does not own"
+        return None
+
+    def client_named_like(self, name: str) -> TokenRecord | None:
+        """The client token whose name equals ``name`` ignoring case, if there is one."""
+        folded = name.casefold()
+        for record in self.load():
+            if record.client and record.name.casefold() == folded:
+                return record
+        return None
 
     def load(self) -> list[TokenRecord]:
         """Return every stored record.
@@ -128,8 +166,14 @@ class TokenStore:
             raise InvalidInputError("a client token cannot be granted an owner compartment")
         with exclusive_lock(self._path):
             records = self.load()
-            if any(record.name == name for record in records):
+            folded = name.casefold()
+            if any(record.name.casefold() == folded for record in records):
                 raise ConflictError(f"a token named {name} already exists; revoke or rotate it")
+            if client and self._agents.holders_of(name):
+                raise ConflictError(
+                    f"{name} is already an agent identifier in the registry; "
+                    "a client token cannot take the name of a registered agent"
+                )
             now = self._clock()
             token = TOKEN_PREFIX + secrets.token_urlsafe(32)
             record = TokenRecord(
@@ -150,6 +194,12 @@ class TokenStore:
             records = self.load()
             for index, record in enumerate(records):
                 if record.id == token_id:
+                    reason = self.refusal_reason(record, records)
+                    if reason is not None:
+                        raise ConflictError(
+                            f"token {record.id} cannot be rotated: {reason}; "
+                            "revoke it and issue a token under another name"
+                        )
                     token = TOKEN_PREFIX + secrets.token_urlsafe(32)
                     rotated = record.model_copy(
                         update={"digest": token_digest(token), "rotated_at": self._clock()}

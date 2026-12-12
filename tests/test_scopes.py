@@ -171,7 +171,7 @@ def test_grants_outside_the_grammar_are_rejected(grant: str) -> None:
 
 def test_compartment_settings(base_env: dict[str, str]) -> None:
     settings = Settings.from_env({**base_env, "RELAY_DEFAULT_COMPARTMENT": "hq"})
-    assert settings.compartments == CompartmentPolicy("hq", frozenset({"main", "hq"}))
+    assert settings.compartments == CompartmentPolicy("hq", frozenset({"main", "hq"}), True)
     for key, value in [
         ("RELAY_DEFAULT_COMPARTMENT", "Hq"),
         ("RELAY_OWNER_COMPARTMENTS", "hq,../x"),

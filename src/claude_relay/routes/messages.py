@@ -37,7 +37,7 @@ def whoami(principal: AnyPrincipal) -> dict[str, Any]:
         "name": principal.name,
         "token_id": principal.token_id,
         "client": principal.client,
-        "grants": "*" if principal.grants is None else sorted(principal.grant_strings),
+        "grants": "*" if principal.is_owner else sorted(principal.grant_strings),
     }
 
 

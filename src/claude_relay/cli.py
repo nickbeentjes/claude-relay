@@ -16,9 +16,10 @@ import uvicorn
 from claude_relay import __version__
 from claude_relay.app import create_app
 from claude_relay.audit import AuditLog
-from claude_relay.config import ConfigError, Settings, load_env_file
+from claude_relay.config import NON_OWNER_DEFAULT_WARNING, ConfigError, Settings, load_env_file
 from claude_relay.errors import RelayError
 from claude_relay.mcp.tools import markdown_table
+from claude_relay.storage.agents import AgentRegistry
 from claude_relay.timeutil import format_timestamp, utc_now
 from claude_relay.tokens import TokenRecord, TokenStore
 
@@ -53,7 +54,14 @@ def _build_parser() -> argparse.ArgumentParser:
     issue.add_argument(
         "--client",
         action="store_true",
-        help="flag the token as a client: it can never hold a grant in an owner compartment",
+        help="the token is for someone outside the owner's own agents: it can never hold a "
+        "grant in an owner compartment and sees only its own agent record",
+    )
+    issue.add_argument(
+        "--agent",
+        action="store_true",
+        help="the token is for one of the owner's own agents. Exactly one of --client and "
+        "--agent is required; there is no default.",
     )
     issue.add_argument("--days", type=int, default=0, help="lifetime in days; 0 never expires")
     actions.add_parser("list", help="show tokens: ids, names, grants, flags, last use")
@@ -82,9 +90,19 @@ def _describe(record: TokenRecord) -> list[str]:
 
 
 def _tokens_command(args: argparse.Namespace, settings: Settings) -> int:
-    store = TokenStore(settings.tokens_file, utc_now, settings.compartments)
+    registry = AgentRegistry(settings.data_dir / "agents", utc_now, settings.active_window)
+    store = TokenStore(settings.tokens_file, utc_now, settings.compartments, registry)
     audit = AuditLog(settings.audit_file, utc_now)
+    if not settings.compartments.default_is_owner:
+        print(
+            "warning: " + NON_OWNER_DEFAULT_WARNING % settings.compartments.default, file=sys.stderr
+        )
     if args.action == "issue":
+        if args.client == args.agent:
+            raise ConfigError(
+                "say what the token is for: --client (someone outside the owner's agents) "
+                "or --agent (one of the owner's own agents); exactly one is required"
+            )
         if args.days < 0:
             raise ConfigError("--days cannot be negative")
         record, token = store.issue(
@@ -104,19 +122,19 @@ def _tokens_command(args: argparse.Namespace, settings: Settings) -> int:
             print("no tokens")
         for record in records:
             expiry = format_timestamp(record.expires_at) if record.expires_at else "never"
-            print(
-                "\t".join(
-                    [
-                        record.id,
-                        record.name,
-                        "client" if record.client else "agent",
-                        ",".join(record.grants),
-                        f"created {format_timestamp(record.created_at)}",
-                        f"expires {expiry}",
-                        f"last used {last_used.get(record.id, 'never')}",
-                    ]
-                )
-            )
+            columns = [
+                record.id,
+                record.name,
+                "client" if record.client else "agent",
+                ",".join(record.grants),
+                f"created {format_timestamp(record.created_at)}",
+                f"expires {expiry}",
+                f"last used {last_used.get(record.id, 'never')}",
+            ]
+            reason = store.refusal_reason(record, records)
+            if reason is not None:
+                columns.append(f"REFUSED: {reason}")
+            print("\t".join(columns))
     elif args.action == "revoke":
         removed = store.revoke(args.token)
         for record in removed:

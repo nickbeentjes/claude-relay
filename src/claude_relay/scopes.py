@@ -24,6 +24,13 @@ compartment, never by string prefix, so ``client-acme/*`` does not cover
 the person who runs the relay. A token flagged ``client`` can never hold a
 grant that reaches into one; that is refused when the token is issued and
 again every time it is presented.
+
+The default compartment is always an owner compartment, whatever the owner
+list says: every thread without a ``.`` lands there, which on an existing
+relay means every thread written so far. A deployment that really wants
+unprefixed threads to be grantable to clients has to say so explicitly
+(``default_is_owner=False``) and must then name at least one other owner
+compartment.
 """
 
 from __future__ import annotations
@@ -73,6 +80,19 @@ class CompartmentPolicy:
 
     default: str
     owners: frozenset[str]
+    default_is_owner: bool = True
+    """Unless this is explicitly ``False`` the default compartment is added to
+    ``owners`` whether or not the caller listed it."""
+
+    def __post_init__(self) -> None:
+        if self.default_is_owner:
+            # Listing other owner compartments must never take the default
+            # compartment off the list: it holds every unprefixed thread.
+            object.__setattr__(self, "owners", frozenset(self.owners) | {self.default})
+        elif self.default in self.owners:
+            raise ValueError("the default compartment is listed as an owner compartment")
+        elif not self.owners:
+            raise ValueError("a non-owner default compartment needs at least one owner compartment")
 
     def compartment_of(self, thread: str) -> str:
         head, separator, _ = thread.partition(SEPARATOR)

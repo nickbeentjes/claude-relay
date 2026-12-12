@@ -13,7 +13,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from claude_relay import __version__
 from claude_relay.auth import require_owner, require_principal
-from claude_relay.config import Settings
+from claude_relay.config import NON_OWNER_DEFAULT_WARNING, Settings
 from claude_relay.errors import RelayError
 from claude_relay.routes import agents, health, mcp, messages, records, spawn, transcript
 from claude_relay.services import build_services
@@ -77,6 +77,8 @@ def create_app(
         settings, clock=clock, spawn_env=spawn_env, memory_transport=memory_transport
     )
     ensure_dir(settings.data_dir)
+    if not settings.compartments.default_is_owner:
+        logger.warning(NON_OWNER_DEFAULT_WARNING, settings.compartments.default)
     if services.spawns.enabled and services.spawns.permission_mode == SKIP_PERMISSIONS:
         logger.warning(
             "RELAY_SPAWN_SKIP_PERMISSIONS is set: spawned agents run with "

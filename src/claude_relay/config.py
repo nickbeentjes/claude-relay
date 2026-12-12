@@ -158,7 +158,27 @@ def _compartments(source: Mapping[str, str]) -> CompartmentPolicy:
         raise ConfigError(
             f"RELAY_DEFAULT_COMPARTMENT / RELAY_OWNER_COMPARTMENTS: {exc.message}"
         ) from exc
-    return CompartmentPolicy(default=default, owners=owners or frozenset({default}))
+    # The default compartment holds every unprefixed thread, so it is an owner
+    # compartment unless the deployment opts out in so many words. Listing other
+    # owner compartments does not take it off the list.
+    default_is_owner = _explicit_bool(source, "RELAY_DEFAULT_COMPARTMENT_IS_OWNER", default=True)
+    if not default_is_owner and not owners - {default}:
+        raise ConfigError(
+            "RELAY_DEFAULT_COMPARTMENT_IS_OWNER=false needs at least one other compartment "
+            "in RELAY_OWNER_COMPARTMENTS: a relay with no owner compartment has no client rule"
+        )
+    if not default_is_owner and default in owners:
+        raise ConfigError(
+            "RELAY_DEFAULT_COMPARTMENT_IS_OWNER=false contradicts RELAY_OWNER_COMPARTMENTS, "
+            "which lists the default compartment"
+        )
+    return CompartmentPolicy(default=default, owners=owners, default_is_owner=default_is_owner)
+
+
+NON_OWNER_DEFAULT_WARNING = (
+    "RELAY_DEFAULT_COMPARTMENT_IS_OWNER=false: the default compartment '%s' is not an owner "
+    "compartment, so every thread without a '.' in its name can be granted to client tokens"
+)
 
 
 def default_spawn_settings_file() -> Path:
@@ -224,6 +244,24 @@ def _spawn_settings(source: Mapping[str, str]) -> SpawnSettings:
 
 def _bool(source: Mapping[str, str], key: str) -> bool:
     value = source.get(key, "").strip().lower()
+    if value in _TRUE:
+        return True
+    if value in _FALSE:
+        return False
+    raise ConfigError(f"{key} must be one of true/false, yes/no, on/off, 1/0")
+
+
+def _explicit_bool(source: Mapping[str, str], key: str, *, default: bool) -> bool:
+    """A flag whose unset or empty value means ``default``, never ``False``.
+
+    ``_bool`` reads an empty value as false, which is right for switches that
+    are off unless turned on. This one guards a protection that is on unless
+    turned off, so only a spelled-out false value turns it off and anything
+    unrecognised is an error rather than a guess.
+    """
+    value = source.get(key, "").strip().lower()
+    if not value:
+        return default
     if value in _TRUE:
         return True
     if value in _FALSE:

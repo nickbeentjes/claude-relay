@@ -28,14 +28,21 @@ from typing import Any, TypeVar
 
 from claude_relay.audit import AuditLog
 from claude_relay.auth import Principal
-from claude_relay.errors import ForbiddenError, InvalidInputError, NotFoundError, RelayError
+from claude_relay.errors import (
+    ConflictError,
+    ForbiddenError,
+    InvalidInputError,
+    NotFoundError,
+    RelayError,
+)
 from claude_relay.scopes import Capability, CompartmentPolicy, Right
 from claude_relay.storage.agents import AgentRecord, AgentRegistry
 from claude_relay.storage.messages import Message, MessagePage, MessageStore, ThreadInfo
+from claude_relay.tokens import TokenStore
 
 T = TypeVar("T")
 
-_RESULTS = {400: "invalid", 403: "forbidden", 404: "not_found", 413: "too_large"}
+_RESULTS = {400: "invalid", 403: "forbidden", 404: "not_found", 409: "conflict", 413: "too_large"}
 
 
 def _result_of(exc: RelayError) -> str:
@@ -199,14 +206,27 @@ class AgentAccess:
     agent whose identifier is its own name. A ``client`` token with
     ``agents:read`` sees only its own record; any other identifier answers
     exactly as an unregistered one does.
+
+    An identifier that is the name of a ``client`` token belongs to that
+    token: nobody else, the owner included, can register it. Direct messages
+    are addressed by name, so an owner-side agent registered under a client's
+    name would have its direct messages readable by that client.
     """
 
-    def __init__(self, agents: AgentRegistry, audit: AuditLog) -> None:
+    def __init__(self, agents: AgentRegistry, audit: AuditLog, tokens: TokenStore) -> None:
         self._agents = agents
         self._audit = audit
+        self._tokens = tokens
 
     def register(self, principal: Principal, **fields: Any) -> AgentRecord:
         self._require_self(principal, "agents.register", fields["identifier"])
+        holder = self._tokens.client_named_like(fields["identifier"])
+        if holder is not None and holder.id != principal.token_id:
+            self._audit.record(principal.token_id, "agents.register", "conflict")
+            raise ConflictError(
+                f"{fields['identifier']} is the name of client token {holder.id}; "
+                "register the agent under another identifier or revoke that token"
+            )
         record = self._agents.register(**fields, token_id=principal.token_id)
         self._audit.record(principal.token_id, "agents.register", "ok")
         return record

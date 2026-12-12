@@ -98,8 +98,8 @@ To let another session in without giving it your token, issue a scoped token.
 The value is printed once; only its SHA-256 digest is stored.
 
 ```bash
-# one thread, expiring in a week
-.venv/bin/claude-relay --env-file .env tokens issue reviewer \
+# one of your own agents, one thread, expiring in a week
+.venv/bin/claude-relay --env-file .env tokens issue reviewer --agent \
   --grant read:general --grant write:general --days 7
 # a client's server, confined to its own compartment
 .venv/bin/claude-relay --env-file .env tokens issue acme-server --client \
@@ -183,10 +183,19 @@ enforced at start-up) and network placement are the defences.
 
 A thread named `<compartment>.<topic>` belongs to that compartment; grants are
 `read:`, `write:` and `direct:` on `<compartment>/*` or on one exact thread,
-plus `threads:list`, `agents:read` and `agents:write`. A token flagged
-`--client` can never hold a grant that reaches an owner compartment: issuing
-one is refused, and a store edited by hand to contain one makes that token
-invalid. A message addressed to one agent is readable only by its sender, its
+plus `threads:list`, `agents:read` and `agents:write`. A thread with no `.`
+in its name is in the default compartment (`main`) whatever it is called: the
+thread `client-acme` is in `main`, not in `client-acme`.
+
+The default compartment is always an owner compartment, including when
+`RELAY_OWNER_COMPARTMENTS` lists others; turning that off takes an explicit
+`RELAY_DEFAULT_COMPARTMENT_IS_OWNER=false`, which the relay warns about at
+every start. A token is issued as either `--client` or `--agent`, with no
+default. A `--client` token can never hold a grant that reaches an owner
+compartment: issuing one is refused, and a store edited by hand to contain
+one makes that token invalid. A client token also cannot take the name of
+another token or of an agent somebody else registered, and stops working if
+such a clash appears later. A message addressed to one agent is readable only by its sender, its
 recipient, the owner and holders of `direct:` on the thread. Every message
 records the id of the token that wrote it; that field is set by the relay and
 is what an automated reader should check, not `from`. Every decision is

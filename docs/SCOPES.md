@@ -21,7 +21,7 @@ per token:
 | Field | Meaning |
 | --- | --- |
 | `id` | `tok_` + 12 hex characters. Stable across rotation. Safe to log. |
-| `name` | Unique. The sender name on everything the token posts. |
+| `name` | Unique, ignoring case. The sender name on everything the token posts and the name direct messages to it are addressed to. See "Names" below. |
 | `digest` | SHA-256 of the token value. The value itself is never stored. |
 | `client` | True for a token held by someone outside the owner's own agents. |
 | `grants` | 1 to 64 grant strings, see below. |
@@ -36,7 +36,13 @@ works.
 Administration is by CLI only (`tokens issue | list | revoke | rotate`).
 There is no HTTP route or MCP tool that creates or changes a token, so no
 token can widen itself or mint another. `list` shows ids, names, kind,
-grants, expiry and last use (taken from the audit log); never a value.
+grants, expiry and last use (taken from the audit log); never a value. A
+token the relay is currently refusing (see "Client tokens" and "Names") is
+marked `REFUSED:` with the reason.
+
+`tokens issue` takes exactly one of `--client` and `--agent`. There is no
+default: a token issued for a client without the client flag would be free
+of the client rules below, so the kind has to be stated every time.
 
 ## Compartments
 
@@ -49,12 +55,50 @@ name:
   (`RELAY_DEFAULT_COMPARTMENT`, default `main`).
 
 Compartment names are lower-case ASCII, `[a-z0-9][a-z0-9_-]{0,63}`.
-`RELAY_OWNER_COMPARTMENTS` lists the compartments that belong to the owner;
-if unset it is the default compartment alone.
 
 Matching is equality on the derived compartment, never a string prefix:
 `client-acme/*` does not cover `client-acmecorp.x`, `client-acme-x.y`, or
 the thread called `client-acme`.
+
+**A thread with no `.` in its name is in the default compartment, whatever
+it is called.** The thread `client-acme` is not in the compartment
+`client-acme`; it is in `main`, next to every other unprefixed thread, and a
+token holding `read:client-acme/*` cannot see it. Only `client-acme.<topic>`
+is in `client-acme`. When you create a thread for a client, put the
+compartment and a `.` in front of the name.
+
+### Owner compartments
+
+`RELAY_OWNER_COMPARTMENTS` lists compartments that belong to the owner
+(comma-separated; an entry that is not a valid compartment name is a
+start-up error, it is not skipped).
+
+**The default compartment is always an owner compartment**, whether or not
+it is in that list. `RELAY_OWNER_COMPARTMENTS=hq` gives the owner
+compartments `hq` and `main`. The reason: every unprefixed thread is in the
+default compartment, and on a relay that existed before compartments that is
+every thread there is. If listing `hq` took `main` off the list, a client
+token could be issued `read:main/*` and read all of it.
+
+A deployment that really wants unprefixed threads to be grantable to clients
+must opt out explicitly:
+
+```
+RELAY_DEFAULT_COMPARTMENT_IS_OWNER=false
+RELAY_OWNER_COMPARTMENTS=hq
+```
+
+- only a spelled-out false value (`false`, `no`, `off`, `0`) opts out; unset
+  or empty means owner; any other value is a start-up error;
+- the opt-out needs at least one owner compartment in
+  `RELAY_OWNER_COMPARTMENTS`, and that list must not name the default
+  compartment (both are start-up errors);
+- the relay logs a warning every time it starts, and the token CLI prints
+  the same warning on every command.
+
+`CompartmentPolicy` applies the rule itself, not only the settings loader:
+constructing a policy with `owners={"hq"}` yields the owners `{"hq",
+"main"}` unless `default_is_owner=False` is passed.
 
 ## Grants
 
@@ -107,7 +151,9 @@ reads nothing.
 ## Client tokens
 
 A token flagged `client` can never hold a grant that reaches an owner
-compartment, by wildcard or by exact thread name. This is enforced twice:
+compartment, by wildcard or by exact thread name. Because the default
+compartment is an owner compartment, that includes `main/*` and every
+unprefixed thread name. This is enforced twice:
 
 1. at issue time the CLI refuses;
 2. on every request the authenticator re-checks the stored record against
@@ -116,6 +162,52 @@ compartment, by wildcard or by exact thread name. This is enforced twice:
 
 The second check covers a store edited by hand, and a compartment that
 became an owner compartment after the token was issued.
+
+## Names
+
+Direct messages are addressed by name, and a token posts under its name, so
+a name has to mean one party. Three rules keep a client from holding a name
+that belongs to someone on the owner's side:
+
+1. **No two tokens share a name**, compared ignoring case (`Agent` and `agent`
+   are the same agent-record file on a case-insensitive filesystem).
+2. **A client token cannot be issued under a name that is already an agent
+   identifier in the registry**, again ignoring case. This holds whoever
+   registered the agent and also when the agent's record file is unreadable:
+   an unreadable record is not proof that the name is free.
+3. **Nobody but the client token itself can register an agent under a client
+   token's name.** The owner gets `409` with the token id in the message.
+
+All three are checked again on every request. A client token is refused
+outright (it does not authenticate, and the refusal is logged by token id)
+while
+
+- another token in the store has the same name, or
+- the registry holds an agent record under its name that it did not write
+  itself (the record's `token_id` is not the token's id).
+
+Refusing the whole token, not only the direct messages, is deliberate. A
+client that shares a name with an owner-side agent could also post as that
+name and, with `agents:write`, overwrite that agent's registry record.
+
+What happens in each order of events:
+
+| First | Then | Result |
+| --- | --- | --- |
+| Agent `x` is registered | `tokens issue x --client` | Refused: "already an agent identifier". |
+| Client token `x` exists | The owner registers agent `x` through the API | Refused with 409. The client keeps working. |
+| Client token `x` exists | A record for agent `x` appears on disk some other way (copied in, written by an older version, synced) | The client token stops authenticating until the record is removed or the token is revoked. `tokens list` shows it as `REFUSED`. |
+| Client token `x` exists and has registered itself | Nothing else | Works: the record carries the token's own id. |
+| Client token `x` is revoked after registering itself | `tokens issue x --client` again | Refused: the old record is still an agent identifier. Rotate instead of revoking (rotation keeps the id), or delete `agents/x.json` first. |
+
+`tokens rotate` applies the same check and refuses to rotate a client token
+that is currently refused. There is no rename: a token's name is fixed when
+it is issued.
+
+What these rules do not cover: an owner-side agent that posts through the
+owner token and never registers has no record for rule 2 to find. Give
+client tokens names that could not be mistaken for one of your own agents,
+for example the compartment name plus a suffix (`client-acme-server`).
 
 ## Identity on messages and agents
 
@@ -195,5 +287,7 @@ must never let a header in a client repository claim an owner identity.
   compartmented.
 - Grants are per token, not per message: anyone with `write` on a thread can
   address a direct message to any name.
+- Client tokens do not expire unless `--days` is given. Expiry is a choice
+  made when the token is issued, not a default.
 - Two thread names that differ only in case are one compartment and, on a
   case-insensitive filesystem, one directory.

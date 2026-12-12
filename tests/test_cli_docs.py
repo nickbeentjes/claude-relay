@@ -47,7 +47,7 @@ def test_token_lifecycle(env_file: Path, capsys: pytest.CaptureFixture[str]) -> 
     assert "client:  yes" in issued
     assert "expires: 2" in issued
 
-    assert cli.main([*base, "issue", "listener", "--grant", "read:main/*"]) == 0
+    assert cli.main([*base, "issue", "listener", "--agent", "--grant", "read:main/*"]) == 0
     assert "expires: never" in capsys.readouterr().out
 
     assert cli.main([*base, "list"]) == 0
@@ -88,7 +88,7 @@ def test_list_shows_last_use_from_the_audit_log(
     env_file: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     base = ["--env-file", str(env_file), "tokens"]
-    assert cli.main([*base, "issue", "listener", "--grant", "read:main/*"]) == 0
+    assert cli.main([*base, "issue", "listener", "--agent", "--grant", "read:main/*"]) == 0
     token_id = re.search(r"id:\s+(tok_[0-9a-f]{12})", capsys.readouterr().out)
     assert token_id is not None
     audit = env_file.parent / "data" / "audit.jsonl"
@@ -101,31 +101,44 @@ def test_list_shows_last_use_from_the_audit_log(
 
 
 @pytest.mark.parametrize(
-    "arguments",
+    ("arguments", "reason"),
     [
-        ["issue", "bad/name", "--grant", "read:shared"],
-        ["issue", "visitor"],
-        ["issue", "visitor", "--grant", "read:../x"],
-        ["issue", "visitor", "--grant", "admin:shared"],
-        ["issue", "visitor", "--grant", "read:Client-Acme/*"],
-        ["issue", "visitor", "--grant", "read:client-acme/**"],
-        ["issue", "owner", "--grant", "read:shared"],
-        ["issue", "visitor", "--grant", "read:shared", "--days", "-1"],
-        ["issue", "visitor", "--grant", "read:main/*", "--client"],
-        ["issue", "visitor", "--grant", "read:shared", "--client"],
-        ["issue", "visitor", *[x for n in range(65) for x in ("--grant", f"read:t{n}")]],
-        ["rotate", "tok_000000000000"],
+        (["issue", "bad/name", "--agent", "--grant", "read:shared"], "invalid token name"),
+        (["issue", "visitor", "--agent"], "at least one grant"),
+        (["issue", "visitor", "--agent", "--grant", "read:../x"], "invalid grant target"),
+        (["issue", "visitor", "--agent", "--grant", "admin:shared"], "invalid grant"),
+        (["issue", "visitor", "--agent", "--grant", "read:Client-Acme/*"], "invalid compartment"),
+        (["issue", "visitor", "--agent", "--grant", "read:client-acme/**"], "invalid grant target"),
+        (["issue", "owner", "--agent", "--grant", "read:shared"], "reserved"),
+        (["issue", "visitor", "--agent", "--grant", "read:shared", "--days", "-1"], "negative"),
+        (["issue", "visitor", "--grant", "read:main/*", "--client"], "owner compartment"),
+        (["issue", "visitor", "--grant", "read:shared", "--client"], "owner compartment"),
+        (
+            ["issue", "visitor", "--agent"]
+            + [x for n in range(65) for x in ("--grant", f"read:t{n}")],
+            "at most 64 grants",
+        ),
+        (["issue", "visitor", "--grant", "read:client-acme/*"], "exactly one is required"),
+        (
+            ["issue", "visitor", "--grant", "read:client-acme/*", "--client", "--agent"],
+            "exactly one is required",
+        ),
+        (["rotate", "tok_000000000000"], "no token with that id"),
     ],
 )
 def test_token_commands_reject_bad_input(
-    env_file: Path, capsys: pytest.CaptureFixture[str], arguments: list[str]
+    env_file: Path, capsys: pytest.CaptureFixture[str], arguments: list[str], reason: str
 ) -> None:
     assert cli.main(["--env-file", str(env_file), "tokens", *arguments]) == 2
-    assert capsys.readouterr().err.startswith("error: ")
+    error = capsys.readouterr().err
+    assert error.startswith("error: ")
+    assert reason in error, "refused for the reason the case is about, not another one"
+    assert not (env_file.parent / "data" / "tokens.json").exists(), "nothing was issued"
 
 
 def test_issue_refuses_a_duplicate_name(env_file: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    base = ["--env-file", str(env_file), "tokens", "issue", "visitor", "--grant", "read:shared"]
+    base = ["--env-file", str(env_file), "tokens", "issue", "visitor", "--agent"]
+    base += ["--grant", "read:shared"]
     assert cli.main(base) == 0
     assert cli.main(base) == 2
     assert "already exists" in capsys.readouterr().err

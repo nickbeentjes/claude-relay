@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from claude_relay.app import create_app
 from claude_relay.config import Settings
 from claude_relay.scopes import CompartmentPolicy
+from claude_relay.storage.agents import AgentRegistry
 from claude_relay.tokens import TokenStore
 
 # Generated per run: no token-shaped literal lives in the repository.
@@ -83,7 +84,10 @@ def owner() -> dict[str, str]:
 
 @pytest.fixture
 def token_store(base_env: dict[str, str], clock: FakeClock) -> TokenStore:
-    return TokenStore(Path(base_env["RELAY_DATA_DIR"]) / "tokens.json", clock, POLICY)
+    """A store over the same files the app under test reads."""
+    data = Path(base_env["RELAY_DATA_DIR"])
+    registry = AgentRegistry(data / "agents", clock, timedelta(seconds=300))
+    return TokenStore(data / "tokens.json", clock, POLICY, registry)
 
 
 @pytest.fixture

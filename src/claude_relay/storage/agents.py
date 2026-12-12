@@ -148,6 +148,30 @@ class AgentRegistry:
             raise NotFoundError(f"agent not registered: {identifier}")
         return record
 
+    def holders_of(self, name: str) -> list[str | None]:
+        """Who registered each record whose identifier equals ``name`` ignoring case.
+
+        One entry per matching record: the ``token_id`` the relay stamped on
+        it, or ``None`` for a record with no token id or one that cannot be
+        parsed. An empty list means the name is not an agent identifier.
+
+        Case is ignored because two identifiers that differ only in case are
+        the same file on a case-insensitive filesystem. An unreadable record
+        still counts, as one that nobody is known to own: callers use this
+        to decide whether a name is taken, and an unreadable file is not
+        proof that it is free.
+        """
+        if not self._agents_dir.is_dir():
+            return []
+        folded = name.casefold()
+        holders: list[str | None] = []
+        for path in sorted(self._agents_dir.glob("*.json")):
+            if path.stem.casefold() != folded:
+                continue
+            record = _parse(path)
+            holders.append(record.token_id if record is not None else None)
+        return holders
+
     def list_all(self) -> list[AgentRecord]:
         if not self._agents_dir.is_dir():
             return []

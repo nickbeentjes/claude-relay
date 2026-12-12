@@ -50,16 +50,15 @@ def build_services(
     audit = AuditLog(settings.audit_file, clock)
     messages = MessageStore(data / "threads", clock, settings.max_message_bytes)
     agents = AgentRegistry(data / "agents", clock, settings.active_window)
+    tokens = TokenStore(settings.tokens_file, clock, policy, agents)
     return Services(
         settings=settings,
-        authenticator=Authenticator(
-            settings.owner_token, TokenStore(settings.tokens_file, clock, policy), clock, policy
-        ),
+        authenticator=Authenticator(settings.owner_token, tokens, clock),
         audit=audit,
         messages=messages,
         threads=ThreadAccess(messages, policy, audit),
         agents=agents,
-        agent_access=AgentAccess(agents, audit),
+        agent_access=AgentAccess(agents, audit, tokens),
         transcript=TranscriptStore(data / "transcript", clock, settings.max_message_bytes),
         questions=QuestionStore(data / "questions", clock),
         ideas=IdeaStore(data / "ideas", clock),
