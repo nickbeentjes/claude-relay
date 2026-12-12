@@ -278,6 +278,10 @@ tenant's repository". A reader must then trust `token_id` per repository
 (messages arriving through the relay API) or verify the commit's origin, and
 must never let a header in a client repository claim an owner identity.
 
+Implemented in 0.3.0: see [SYNC.md](SYNC.md) for the store itself, the
+`owner`/`client` node kinds and what a shared repository does and does not
+prove about `token_id`.
+
 ## Not covered
 
 - No rate limiting or lockout; a wrong token costs one SHA-256 and a compare.

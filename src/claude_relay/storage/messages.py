@@ -111,11 +111,13 @@ class MessageStore:
         clock: Clock,
         max_message_bytes: int,
         suffix_factory: Callable[[], str] = _random_suffix,
+        after_write: Callable[[str, str], object] | None = None,
     ) -> None:
         self._threads_dir = threads_dir
         self._clock = clock
         self._max_message_bytes = max_message_bytes
         self._suffix_factory = suffix_factory
+        self._after_write = after_write
 
     def post(
         self,
@@ -164,6 +166,10 @@ class MessageStore:
                 create_exclusive(target, text)
             except FileExistsError:
                 continue
+            if self._after_write is not None:
+                # The message is stored; what follows (publishing it to other
+                # nodes) reports its own outcome and never undoes the write.
+                self._after_write(thread, filename)
             return Message(
                 thread=thread,
                 filename=filename,

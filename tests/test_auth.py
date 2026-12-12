@@ -40,6 +40,7 @@ EXPECTED_SCOPES = {
     ("GET", "/spawns"): "owner",
     ("GET", "/spawns/{handle}"): "owner",
     ("GET", "/spawns/{handle}/log"): "owner",
+    ("GET", "/sync"): "owner",
 }
 PATH_VALUES = {
     "{thread}": "shared",

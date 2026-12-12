@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
@@ -15,7 +17,7 @@ from claude_relay import __version__
 from claude_relay.auth import require_owner, require_principal
 from claude_relay.config import NON_OWNER_DEFAULT_WARNING, Settings
 from claude_relay.errors import RelayError
-from claude_relay.routes import agents, health, mcp, messages, records, spawn, transcript
+from claude_relay.routes import agents, health, mcp, messages, records, spawn, sync, transcript
 from claude_relay.services import build_services
 from claude_relay.spawn import SKIP_PERMISSIONS
 from claude_relay.storage.fsio import ensure_dir
@@ -34,6 +36,7 @@ PROTECTED_ROUTERS = (
     (transcript.router, require_owner),
     (records.router, require_owner),
     (spawn.router, require_owner),
+    (sync.router, require_owner),
 )
 
 
@@ -85,9 +88,28 @@ def create_app(
             "--dangerously-skip-permissions and can do anything this account can"
         )
 
+    if services.sync is not None:
+        # Opens (or creates) the clone and tries one sync. An unreachable
+        # remote is not an error here; a clone of some other remote is.
+        services.sync.start()
+
+    async def sync_forever(interval: int) -> None:
+        while services.sync is not None:
+            await asyncio.sleep(interval)
+            await asyncio.to_thread(services.sync.sync)
+
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        timer = (
+            asyncio.create_task(sync_forever(settings.sync.interval_seconds))
+            if settings.sync is not None
+            else None
+        )
         yield
+        if timer is not None:
+            timer.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await timer
         await services.spawns.shutdown()
 
     # The interactive docs and the OpenAPI document are routes too, and they

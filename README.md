@@ -131,6 +131,7 @@ Every route except `/health` requires `Authorization: Bearer <token>`.
 | `POST /questions`, `GET /questions`, `POST /questions/{id}/answer` | owner | Pending questions |
 | `POST /ideas`, `GET /ideas` | owner | Idea drop |
 | `POST /spawns`, `GET /spawns`, `GET /spawns/{handle}`, `GET /spawns/{handle}/log` | owner | Spawn |
+| `GET /sync` | owner | Git sync state: `ok`, `offline` or `halted`, and commits waiting |
 
 Timestamps are ISO 8601 in UTC. A `since` value must carry an offset (`Z` or
 `+00:00`); it is exclusive, so passing the timestamp of the last item seen
@@ -202,6 +203,13 @@ is what an automated reader should check, not `from`. Every decision is
 appended to `audit.jsonl` (token id, action, compartment, thread, time,
 result; never a body or a token value). The full model, its limits and how a
 per-tenant store inherits it are in [docs/SCOPES.md](docs/SCOPES.md).
+
+Messages can optionally be kept in a git clone synced with one remote
+repository per tenant, so several nodes share a store and a client node
+holds only its own. A write is committed and pushed; a remote that rewrites
+history or carries anything but new message files halts sync instead of
+being applied. See [docs/SYNC.md](docs/SYNC.md), including what has not
+been exercised (a hosted git service, a long-running node).
 
 There is no unauthenticated mode and no built-in secret: without an owner
 token of 32+ characters that is not a placeholder the service does not start.

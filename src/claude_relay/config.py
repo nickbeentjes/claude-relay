@@ -10,6 +10,8 @@ is a start-up error.
 from __future__ import annotations
 
 import os
+import re
+import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import timedelta
@@ -62,6 +64,22 @@ class SpawnSettings:
 
 
 @dataclass(frozen=True)
+class SyncSettings:
+    """One tenant's git-synced message store. See ``docs/SYNC.md``."""
+
+    remote: str
+    repo_dir: Path
+    branch: str
+    node_id: str
+    node_kind: str
+    compartments: frozenset[str]
+    interval_seconds: int
+    timeout_seconds: int
+    credential_file: Path | None
+    git_bin: str
+
+
+@dataclass(frozen=True)
 class Settings:
     owner_token: str
     data_dir: Path
@@ -76,6 +94,7 @@ class Settings:
     spawn: SpawnSettings
     memory_url: str | None
     memory_token: str | None
+    sync: SyncSettings | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -102,14 +121,16 @@ class Settings:
         if memory_url is not None and not memory_url.startswith(("http://", "https://")):
             raise ConfigError("RELAY_MEMORY_URL must start with http:// or https://")
 
+        compartments = _compartments(source)
         return cls(
+            sync=_sync_settings(source, data_dir, (tokens_file, audit_file), compartments),
             owner_token=owner_token,
             data_dir=data_dir,
             host=source.get("RELAY_HOST", "127.0.0.1"),
             port=_int(source, "RELAY_PORT", 8080, minimum=1, maximum=65535),
             tokens_file=tokens_file,
             audit_file=audit_file,
-            compartments=_compartments(source),
+            compartments=compartments,
             max_message_bytes=max_message_bytes,
             max_body_bytes=max_body_bytes,
             active_window=timedelta(
@@ -240,6 +261,139 @@ def _spawn_settings(source: Mapping[str, str]) -> SpawnSettings:
         settings_file=settings_file,
         skip_permissions=skip_permissions,
     )
+
+
+SYNC_KEYS = (
+    "RELAY_SYNC_REMOTE",
+    "RELAY_SYNC_DIR",
+    "RELAY_SYNC_BRANCH",
+    "RELAY_SYNC_NODE_ID",
+    "RELAY_SYNC_NODE_KIND",
+    "RELAY_SYNC_COMPARTMENTS",
+    "RELAY_SYNC_INTERVAL_SECONDS",
+    "RELAY_SYNC_GIT_TIMEOUT_SECONDS",
+    "RELAY_SYNC_CREDENTIAL_FILE",
+    "RELAY_SYNC_GIT_BIN",
+)
+# A credential belongs in a file named by RELAY_SYNC_CREDENTIAL_FILE. These
+# names are what people reach for first; reading one would put the value in
+# the process environment, so each is refused instead.
+SYNC_VALUE_KEYS = tuple(f"RELAY_SYNC_{name}" for name in ("TOKEN", "CREDENTIAL", "PASSWORD"))
+NODE_KINDS = ("owner", "client")
+_NODE_ID_RE = re.compile(r"[a-z0-9]{2,16}")
+_BRANCH_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,63}")
+_URL_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*)://([^/@]*@)?")
+
+
+def _sync_settings(
+    source: Mapping[str, str],
+    data_dir: Path,
+    local_files: tuple[Path, ...],
+    policy: CompartmentPolicy,
+) -> SyncSettings | None:
+    """Parse the ``RELAY_SYNC_*`` variables; ``None`` when sync is not configured.
+
+    Sync is all or nothing: a half-filled configuration is an error, never a
+    relay that quietly runs without syncing or with a guessed tenant.
+    """
+    for key in SYNC_VALUE_KEYS:
+        if source.get(key, ""):
+            raise ConfigError(
+                f"{key} is not read: put the credential in a file only this user can read "
+                "and name it in RELAY_SYNC_CREDENTIAL_FILE"
+            )
+    remote = source.get("RELAY_SYNC_REMOTE", "").strip()
+    if not remote:
+        stray = [key for key in SYNC_KEYS if source.get(key, "").strip()]
+        if stray:
+            raise ConfigError(f"{', '.join(stray)} set without RELAY_SYNC_REMOTE")
+        return None
+    _check_remote(remote)
+
+    node_id = source.get("RELAY_SYNC_NODE_ID", "").strip()
+    if not _NODE_ID_RE.fullmatch(node_id):
+        raise ConfigError("RELAY_SYNC_NODE_ID must be 2-16 characters from a-z 0-9")
+    node_kind = source.get("RELAY_SYNC_NODE_KIND", "").strip()
+    if node_kind not in NODE_KINDS:
+        raise ConfigError("RELAY_SYNC_NODE_KIND must be 'owner' or 'client'")
+    try:
+        compartments = frozenset(
+            require_compartment(item.strip())
+            for item in source.get("RELAY_SYNC_COMPARTMENTS", "").split(",")
+            if item.strip()
+        )
+    except InvalidInputError as exc:
+        raise ConfigError(f"RELAY_SYNC_COMPARTMENTS: {exc.message}") from exc
+    if not compartments:
+        raise ConfigError("RELAY_SYNC_COMPARTMENTS must list the compartments this store carries")
+    owned = sorted(c for c in compartments if policy.is_owner_compartment(c))
+    if node_kind == "client" and owned:
+        raise ConfigError(
+            f"RELAY_SYNC_NODE_KIND=client cannot carry owner compartments ({', '.join(owned)}): "
+            "a client node holds only its own tenant's store"
+        )
+    if node_kind == "owner" and len(owned) != len(compartments):
+        raise ConfigError(
+            "RELAY_SYNC_NODE_KIND=owner carries only owner compartments: "
+            "a client tenant's messages go in that tenant's own store"
+        )
+
+    branch = source.get("RELAY_SYNC_BRANCH", "").strip() or "main"
+    if not _BRANCH_RE.fullmatch(branch) or ".." in branch:
+        raise ConfigError("RELAY_SYNC_BRANCH is not a plain branch name")
+    repo_dir = _path(source, "RELAY_SYNC_DIR", data_dir / "store")
+    # Tokens, the audit log, the agent registry and every other local record
+    # live under the data directory. None of it may sit inside the clone.
+    for inside in (data_dir, *local_files):
+        if inside == repo_dir or inside.is_relative_to(repo_dir):
+            raise ConfigError(
+                "RELAY_SYNC_DIR must not contain the data directory, the token store "
+                "or the audit log: only messages belong in the synced store"
+            )
+    return SyncSettings(
+        remote=remote,
+        repo_dir=repo_dir,
+        branch=branch,
+        node_id=node_id,
+        node_kind=node_kind,
+        compartments=compartments,
+        interval_seconds=_int(source, "RELAY_SYNC_INTERVAL_SECONDS", 45, minimum=5, maximum=3600),
+        timeout_seconds=_int(source, "RELAY_SYNC_GIT_TIMEOUT_SECONDS", 30, minimum=1, maximum=300),
+        credential_file=_credential_file(source),
+        git_bin=source.get("RELAY_SYNC_GIT_BIN", "").strip() or "git",
+    )
+
+
+def _check_remote(remote: str) -> None:
+    """Refuse a remote that carries a credential or could run a program.
+
+    The messages never quote the value: it may be the very thing being refused.
+    """
+    if remote.startswith("-") or "::" in remote or any(c.isspace() for c in remote):
+        raise ConfigError("RELAY_SYNC_REMOTE is not a plain repository address")
+    match = _URL_RE.match(remote)
+    if match is None:
+        return  # a local path, or host:path over ssh
+    scheme, userinfo = match.group(1).lower(), match.group(2) or ""
+    if scheme not in {"https", "ssh", "file"}:
+        raise ConfigError("RELAY_SYNC_REMOTE must use https, ssh or a local path")
+    if userinfo and (scheme != "ssh" or ":" in userinfo):
+        raise ConfigError(
+            "RELAY_SYNC_REMOTE must not contain a user name or credential: "
+            "use RELAY_SYNC_CREDENTIAL_FILE"
+        )
+
+
+def _credential_file(source: Mapping[str, str]) -> Path | None:
+    raw = source.get("RELAY_SYNC_CREDENTIAL_FILE", "").strip()
+    if not raw:
+        return None
+    path = Path(raw).expanduser().resolve()
+    if not path.is_file():
+        raise ConfigError("RELAY_SYNC_CREDENTIAL_FILE does not name a file")
+    if stat.S_IMODE(path.stat().st_mode) & 0o077:
+        raise ConfigError("RELAY_SYNC_CREDENTIAL_FILE is readable by other users: chmod 600 it")
+    return path
 
 
 def _bool(source: Mapping[str, str], key: str) -> bool:

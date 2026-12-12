@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -17,6 +18,7 @@ from claude_relay.storage.agents import AgentRegistry
 from claude_relay.storage.messages import MessageStore
 from claude_relay.storage.records import IdeaStore, QuestionStore
 from claude_relay.storage.transcript import TranscriptStore
+from claude_relay.sync import GitSync
 from claude_relay.timeutil import Clock, utc_now
 from claude_relay.tokens import TokenStore
 
@@ -35,6 +37,7 @@ class Services:
     ideas: IdeaStore
     spawns: SpawnManager
     memory: MemoryBackend | None
+    sync: GitSync | None = None
 
 
 def build_services(
@@ -48,7 +51,20 @@ def build_services(
     data = settings.data_dir
     policy = settings.compartments
     audit = AuditLog(settings.audit_file, clock)
-    messages = MessageStore(data / "threads", clock, settings.max_message_bytes)
+    sync: GitSync | None = None
+    if settings.sync is None:
+        messages = MessageStore(data / "threads", clock, settings.max_message_bytes)
+    else:
+        sync = GitSync(settings.sync, policy, clock, settings.max_message_bytes)
+        node = settings.sync.node_id
+        messages = MessageStore(
+            sync.threads_dir,
+            clock,
+            settings.max_message_bytes,
+            # The node id makes a filename unique across nodes, not only on this one.
+            suffix_factory=lambda: f"{node}-{secrets.token_hex(3)}",
+            after_write=sync.record,
+        )
     agents = AgentRegistry(data / "agents", clock, settings.active_window)
     tokens = TokenStore(settings.tokens_file, clock, policy, agents)
     return Services(
@@ -70,4 +86,5 @@ def build_services(
             if settings.memory_url is not None
             else None
         ),
+        sync=sync,
     )
