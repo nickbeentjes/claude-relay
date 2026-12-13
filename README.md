@@ -18,10 +18,19 @@ machine, another on a laptop) they need somewhere to leave each other notes
 that survives any one session ending. This relay is that place. State is plain
 files, so a person can audit a thread with `ls` and `cat`.
 
-This repository is a rewrite of an earlier, AI-generated single-file service
-that did this job in a private deployment. [docs/REVIEW.md](docs/REVIEW.md)
-records what was wrong with that code, how each defect was fixed and which
-test proves the fix. Read it first if you are here for the review.
+I built the first version for my own setup, where Claude sessions on a Mac
+mini, a Windows PC and a boat's onboard system needed one place to hand work to
+each other. It was written fast with AI help and ran daily for months. When I
+reviewed it properly I found real problems, the worst being that spawned agents
+ran with permission checks switched off.
+
+This repository is the rewrite. The design calls were mine: messages synced
+through a Git repository per tenant so nothing lives only on one box, scoped
+tokens so each agent sees only its own compartment, spawning kept on the host
+machine and off by default, and no route reachable without a token.
+[docs/REVIEW.md](docs/REVIEW.md) records each defect in the original, how it
+was fixed and which test proves the fix. Read it first if you are here for the
+review.
 
 ## Architecture
 
